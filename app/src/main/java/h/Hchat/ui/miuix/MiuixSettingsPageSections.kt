@@ -1556,6 +1556,14 @@ internal fun SkipMiniProgramVideoAdsMiuixPage(
             )
         )
     }
+    var interceptPopup by remember {
+        mutableStateOf(
+            sp.getBoolean(
+                SkipMiniProgramVideoAdsSettings.KEY_INTERCEPT_POPUP,
+                SkipMiniProgramVideoAdsSettings.DEFAULT_INTERCEPT_POPUP
+            )
+        )
+    }
     PageScaffold(
         title = provider.title(),
         largeTitle = provider.title(),
@@ -1587,6 +1595,21 @@ internal fun SkipMiniProgramVideoAdsMiuixPage(
                             ).apply()
                         }
                     )
+                    if (enabled) {
+                        InsetDivider()
+                        SwitchRow(
+                            checked = interceptPopup,
+                            title = "拦截广告页呼出（无弹窗直领）",
+                            summary = "开启后直接拦截激励广告弹窗并回调已完播；若个别短剧/服务端校验无法领奖，关闭此项将改用 1 秒快播后自动关闭",
+                            onCheckedChange = {
+                                interceptPopup = it
+                                sp.edit().putBoolean(
+                                    SkipMiniProgramVideoAdsSettings.KEY_INTERCEPT_POPUP,
+                                    it
+                                ).apply()
+                            }
+                        )
+                    }
                 }
             }
         }
