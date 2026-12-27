@@ -1609,6 +1609,11 @@ object ScriptPluginRuntime {
             h.Hchat.utils.HLog.e("$TAG 插件卸载回调失败: ${loaded.plugin.name} ${it.message}", it)
         }
         bridge?.unhookPlugin(pluginId)
+        runCatching {
+            withInterpreterLock(loaded.interpreter) {
+                loaded.interpreter.nameSpace?.clear()
+            }
+        }
         notifyPluginCatalogChanged()
         return Result.success(Unit)
     }
@@ -1620,8 +1625,19 @@ object ScriptPluginRuntime {
         }
     }
 
+    @Synchronized
     fun destroyForHotReload() {
         runCatching { unloadAllPlugins() }
+        runCatching {
+            scriptRootObserver?.stopWatching()
+            scriptRootObserver = null
+        }
+        val observers = pluginDirObservers.values.toList()
+        pluginDirObservers.clear()
+        observers.forEach { runCatching { it.stopWatching() } }
+        val tasks = reloadTasks.values.toList()
+        reloadTasks.clear()
+        tasks.forEach { mainHandler.removeCallbacks(it) }
     }
 
     @Synchronized

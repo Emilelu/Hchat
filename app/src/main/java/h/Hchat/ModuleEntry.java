@@ -12,6 +12,7 @@ import h.Hchat.hooks.core.FeatureRegistry;
 import h.Hchat.hooks.core.FeatureContext;
 import h.Hchat.hooks.core.DexInstallScheduler;
 import h.Hchat.hooks.core.FeatureManager;
+import h.Hchat.hooks.core.HchatMemoryTrimmer;
 import h.Hchat.hooks.core.HookMonitor;
 import h.Hchat.hooks.core.HookRegistry;
 import h.Hchat.hooks.core.MainHotReload;
@@ -159,6 +160,8 @@ public class ModuleEntry extends XposedModule {
                         CrashReportRuntime.uninstallForHotReload(app);
                     } catch (Throwable ignored) {
                     }
+                    HchatMemoryTrimmer.uninstall();
+                    HchatMemoryTrimmer.trimCaches();
                     closeDexKitBridges();
                     eventBus.clearAll();
                     uiRegistry.clear();
@@ -621,6 +624,9 @@ public class ModuleEntry extends XposedModule {
             nativeLibraryLoader.loadDexKit(hostContext, getClass().getClassLoader());
             nativeLibraryLoader.loadSilkCodec(hostContext, getClass().getClassLoader());
 
+            if (hostContext instanceof Application) {
+                HchatMemoryTrimmer.install((Application) hostContext);
+            }
             Context moduleContext = createModuleContext(hostContext);
             ConfigStore configStore = new ConfigStore(hostContext);
 
@@ -739,7 +745,7 @@ public class ModuleEntry extends XposedModule {
             String key = apkPath != null ? apkPath : "";
             DexKitBridge cached = DEXKIT_BRIDGES.get(key);
             if (cached != null) return cached;
-            DexKitBridge bridge = DexKitBridge.createManaged(apkPath, 30_000L);
+            DexKitBridge bridge = DexKitBridge.createManaged(apkPath, 8_000L);
             DEXKIT_BRIDGES.put(key, bridge);
             return bridge;
         }

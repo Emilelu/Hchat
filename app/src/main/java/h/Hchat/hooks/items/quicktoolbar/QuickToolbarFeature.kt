@@ -79,6 +79,7 @@ private class QuickToolbarRuntime(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val attachedFooters = Collections.synchronizedMap(WeakHashMap<View, Boolean>())
     private val overlays = Collections.synchronizedMap(WeakHashMap<View, QuickToolbarOverlay>())
+    private val detachListeners = Collections.synchronizedMap(WeakHashMap<View, View.OnAttachStateChangeListener>())
     private val appPanelToFooter = Collections.synchronizedMap(WeakHashMap<Any, WeakReference<View>>())
     private val pendingRefreshes = Collections.synchronizedMap(WeakHashMap<View, MutableList<Runnable>>())
     private val iconRetryCount = Collections.synchronizedMap(WeakHashMap<View, Int>())
@@ -127,7 +128,18 @@ private class QuickToolbarRuntime(
         override fun onActivityPaused(activity: Activity) = Unit
         override fun onActivityStopped(activity: Activity) = Unit
         override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-        override fun onActivityDestroyed(activity: Activity) = Unit
+        override fun onActivityDestroyed(activity: Activity) {
+            val cleanup = {
+                val stale = synchronized(overlays) {
+                    overlays.keys.filter { footer ->
+                        !footer.isAttachedToWindow || isViewOwnedByActivity(footer, activity)
+                    }
+                }
+                stale.forEach(::onFooterDetached)
+                h.Hchat.ui.miuix.liquid.SharedChatBackdropHub.pruneStale(activity)
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) cleanup() else mainHandler.post(cleanup)
+        }
     }
 
     private val preferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -304,6 +316,10 @@ private class QuickToolbarRuntime(
         }
         synchronized(attachedFooters) { attachedFooters.clear() }
         mainHandler.post {
+            val listeners = synchronized(detachListeners) {
+                detachListeners.entries.map { it.key to it.value }.also { detachListeners.clear() }
+            }
+            listeners.forEach { (footer, listener) -> footer.removeOnAttachStateChangeListener(listener) }
             val snapshot = synchronized(overlays) {
                 overlays.values.toList().also { overlays.clear() }
             }
@@ -337,11 +353,28 @@ private class QuickToolbarRuntime(
         appPanelToFooter[panel] = WeakReference(footer)
     }
 
+    private fun ensureDetachListener(footer: View) {
+        val existing = synchronized(detachListeners) { detachListeners[footer] }
+        if (existing != null) return
+        val listener = object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) = Unit
+            override fun onViewDetachedFromWindow(v: View) {
+                onFooterDetached(v)
+            }
+        }
+        synchronized(detachListeners) {
+            if (detachListeners.containsKey(footer)) return
+            detachListeners[footer] = listener
+        }
+        footer.addOnAttachStateChangeListener(listener)
+    }
+
     private fun onFooterAttached(footer: View) {
         if (!active) return
         synchronized(attachedFooters) { attachedFooters[footer] = true }
         val config = QuickToolbarSettings.read(prefs)
         if (!config.enabled) return
+        ensureDetachListener(footer)
         val overlay = synchronized(overlays) {
             overlays.getOrPut(footer) { QuickToolbarOverlay(footer, config) }
         }
@@ -351,6 +384,8 @@ private class QuickToolbarRuntime(
 
     private fun onFooterDetached(footer: View) {
         synchronized(attachedFooters) { attachedFooters.remove(footer) }
+        val listener = synchronized(detachListeners) { detachListeners.remove(footer) }
+        if (listener != null) footer.removeOnAttachStateChangeListener(listener)
         cancelFooterRefreshes(footer)
         iconRetryCount.remove(footer)
         val overlay = synchronized(overlays) { overlays.remove(footer) }
@@ -366,11 +401,22 @@ private class QuickToolbarRuntime(
     private fun scheduleFooterRefresh(footer: View, delaysMs: List<Long>) {
         if (!active) return
         cancelFooterRefreshes(footer)
+        val footerRef = WeakReference(footer)
         val tasks = ArrayList<Runnable>(delaysMs.size)
         for (delay in delaysMs) {
-            val task = Runnable {
-                if (!active || !footer.isAttachedToWindow) return@Runnable
-                refreshFooter(footer, retryIfMissingIcons = delay >= 250L)
+            lateinit var task: Runnable
+            task = Runnable {
+                val target = footerRef.get()
+                if (target != null) {
+                    synchronized(pendingRefreshes) {
+                        val list = pendingRefreshes[target]
+                        list?.remove(task)
+                        if (list != null && list.isEmpty()) pendingRefreshes.remove(target)
+                    }
+                    if (active && target.isAttachedToWindow) {
+                        refreshFooter(target, retryIfMissingIcons = delay >= 250L)
+                    }
+                }
             }
             tasks.add(task)
             if (delay <= 0L) {
@@ -379,7 +425,9 @@ private class QuickToolbarRuntime(
                 mainHandler.postDelayed(task, delay)
             }
         }
-        pendingRefreshes[footer] = tasks
+        synchronized(pendingRefreshes) {
+            pendingRefreshes[footer] = tasks
+        }
     }
 
     private fun cancelFooterRefreshes(footer: View) {
@@ -403,6 +451,7 @@ private class QuickToolbarRuntime(
                 extracted.items.map { QuickToolbarKnownItem(key = it.key, label = it.label) }
             )
         }
+        ensureDetachListener(footer)
         val overlay = synchronized(overlays) {
             overlays.getOrPut(footer) { QuickToolbarOverlay(footer, config) }
         }
@@ -413,9 +462,11 @@ private class QuickToolbarRuntime(
             val retries = iconRetryCount[footer] ?: 0
             if (retries < MAX_ICON_RETRIES) {
                 iconRetryCount[footer] = retries + 1
+                val footerRef = WeakReference(footer)
                 val retryTask = Runnable {
-                    if (active && footer.isAttachedToWindow) {
-                        refreshFooter(footer, retryIfMissingIcons = true)
+                    val target = footerRef.get() ?: return@Runnable
+                    if (active && target.isAttachedToWindow) {
+                        refreshFooter(target, retryIfMissingIcons = true)
                     }
                 }
                 mainHandler.postDelayed(retryTask, ICON_RETRY_DELAY_MS)
@@ -423,6 +474,15 @@ private class QuickToolbarRuntime(
         } else if (!extracted.hasPendingIcons) {
             iconRetryCount.remove(footer)
         }
+    }
+
+    private fun isViewOwnedByActivity(view: View, activity: Activity): Boolean {
+        var ctx = view.context
+        while (ctx is android.content.ContextWrapper) {
+            if (ctx === activity) return true
+            ctx = ctx.baseContext
+        }
+        return ctx === activity || view.rootView === activity.window?.decorView
     }
 
     private companion object {

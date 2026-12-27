@@ -212,8 +212,10 @@ private class LiquidGlassMenuController(
 
         val vto = targetCard.viewTreeObserver
         if (vto.isAlive) {
+            val vtoRef = WeakReference(vto)
             vto.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
                 override fun onPreDraw(): Boolean {
+                    vtoRef.get()?.takeIf { it.isAlive }?.removeOnPreDrawListener(this)
                     val card = cardRef.get()
                     if (card != null && card.viewTreeObserver.isAlive) {
                         card.viewTreeObserver.removeOnPreDrawListener(this)
@@ -467,6 +469,9 @@ private class LiquidGlassMenuController(
             override fun onViewAttachedToWindow(v: View) = Unit
             override fun onViewDetachedFromWindow(v: View) {
                 v.removeOnAttachStateChangeListener(this)
+                if (v.background is LiquidGlassDrawable) {
+                    v.background = null
+                }
                 if (!bitmap.isRecycled) {
                     bitmap.recycle()
                 }
