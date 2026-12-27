@@ -69,9 +69,9 @@
 
 | 分支 | 说明 | Xposed API |
 | --- | --- | --- |
-| `main` | 默认主分支，完整功能版本 | 传统 API 82 |
+| `main` | 默认主分支，完整功能版本，支持免重启热重载 | libxposed API 102 |
+| `102` | 个人精简分支（基于 `my-only` 迁移至 `libxposed API 102`，支持免重启热重载） | libxposed API 102 |
 | `my-only` | 个人精简分支（移除公众号广告、链接解析、表情上限、旧版输入框等项） | 传统 API 82 |
-| `102` | 基于 `my-only` 迁移至 `libxposed API 102`，支持免重启热重载 | libxposed API 102 |
 
 ---
 
