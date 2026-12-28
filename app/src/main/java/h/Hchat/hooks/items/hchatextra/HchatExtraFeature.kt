@@ -70,6 +70,7 @@ class HchatExtraFeature : BaseFeature() {
 
     override fun onFeatureInit(context: FeatureContext) {
         HchatExtraSettings.migrateLegacyPreferences(context.hostContext())
+        SkipWebRiskHooker.syncFromPreferences(context.hostContext())
         registerSettingsProvider(MessageDetailsSettingsProvider())
         registerSettingsProvider(GroupMemberHistorySettingsProvider())
         registerSettingsProvider(RedPacketDetailsSettingsProvider())
@@ -78,18 +79,28 @@ class HchatExtraFeature : BaseFeature() {
 
     override fun onFeatureInstall(context: FeatureContext) {
         hooker = HchatExtraHooker(context, ::logError)
-        scheduleInstall()
+        scheduleInstall(context)
         subscribe(Events.DexReady::class.java) {
-            scheduleInstall()
+            scheduleInstall(context)
         }
     }
 
     override fun onFeatureDestroy(context: FeatureContext) {
+        DexInstallScheduler.cancel(SkipWebRiskHooker.SCHEDULER_KEY)
+        SkipWebRiskHooker.clearRuntimeCaches()
         hooker?.destroy()
         hooker = null
     }
 
-    private fun scheduleInstall() {
+    private fun scheduleInstall(context: FeatureContext) {
+        DexInstallScheduler.schedule(
+            SkipWebRiskHooker.SCHEDULER_KEY,
+            "跳过网页风险",
+            stage = DexInstallScheduler.Stage.BRIDGE,
+            priority = -50
+        ) {
+            SkipWebRiskHooker.installMainProcess(context, ::logError)
+        }
         DexInstallScheduler.schedule(ID, name()) {
             hooker?.install() == true
         }
@@ -243,6 +254,13 @@ private class HchatExtraHooker(
         logger = logger
     )
     private val messageDetailsPrefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == HchatExtraSettings.KEY_SKIP_WEB_RISK) {
+            SkipWebRiskHooker.syncCrossProcessState(
+                context.hostContext(),
+                enabled(HchatExtraSettings.KEY_SKIP_WEB_RISK, HchatExtraSettings.DEFAULT_SKIP_WEB_RISK)
+            )
+            return@OnSharedPreferenceChangeListener
+        }
         if (key in MESSAGE_DETAILS_CONFIG_KEYS) {
             messageDetailsConfig = readMessageDetailsConfig()
             forwardedRecordTypes.refresh()
@@ -400,7 +418,6 @@ private class HchatExtraHooker(
     fun install(): Boolean {
         var hooked = 0
         runCatching {
-            if (installSkipWebRisk()) hooked++
             if (installRedPacketDetails()) hooked++
             if (installGroupMemberHistory()) hooked++
         }.onFailure {
@@ -411,31 +428,6 @@ private class HchatExtraHooker(
 
     private fun enabled(key: String, def: Boolean): Boolean =
         prefs.getBoolean(key, def)
-
-    private fun installSkipWebRisk(): Boolean {
-        var hooked = false
-        val intercept = locateMethod(
-            "web_risk_intercept_enabled",
-            listOf("MicroMsg.WebViewHighRiskAdH5Interceptor", "isInterceptEnabled, expt=")
-        ) ?: return false
-        hooked = hookOnce(intercept) { param ->
-            if (enabled(HchatExtraSettings.KEY_SKIP_WEB_RISK, HchatExtraSettings.DEFAULT_SKIP_WEB_RISK)) {
-                param.result = false
-            }
-        } || hooked
-        val safe = locateMethodsInClass(
-            "web_risk_url_safe",
-            intercept.declaringClass,
-            listOf("http", "https")
-        ).firstOrNull { it.returnType == java.lang.Boolean.TYPE || it.returnType == java.lang.Boolean::class.java }
-            ?: return hooked
-        hooked = hookOnce(safe) { param ->
-            if (enabled(HchatExtraSettings.KEY_SKIP_WEB_RISK, HchatExtraSettings.DEFAULT_SKIP_WEB_RISK)) {
-                param.result = true
-            }
-        } || hooked
-        return hooked
-    }
 
     private fun installRedPacketDetails(): Boolean {
         var hooked = false
@@ -779,31 +771,6 @@ private class HchatExtraHooker(
             current = current.superclass
         }
         return false
-    }
-
-    private fun locateMethodsInClass(cacheName: String, clazz: Class<*>, strings: List<String>): List<Method> {
-        val methodCacheKey = methodCacheKey()
-        val cached = DexMethodCache.loadList(methodPrefs, methodCacheKey, context.hostClassLoader(), cacheName)
-            .filter { it.declaringClass == clazz }
-        if (cached.isNotEmpty()) return cached
-        val methods = runCatching {
-            context.dexKitBridge().findMethod(
-                FindMethod().apply {
-                    matcher(
-                        MethodMatcher().apply {
-                            declaredClass(clazz.name)
-                            usingStrings(strings)
-                        }
-                    )
-                }
-            ).mapNotNull { it.toRuntimeMethodOrNull() }
-        }.getOrElse {
-            logger("DexKit定位失败: $cacheName", it)
-            emptyList()
-        }
-        if (methods.isNotEmpty()) DexMethodCache.saveList(methodPrefs, methodCacheKey, cacheName, methods)
-        else DexMethodCache.clear(methodPrefs, methodCacheKey, cacheName)
-        return methods
     }
 
     private fun MethodData.toRuntimeMethodOrNull(): Method? {
