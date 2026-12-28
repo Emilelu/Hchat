@@ -7,8 +7,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -23,7 +21,6 @@ import h.Hchat.hooks.items.floatingchattopbar.FloatingChatTopBarSettings
 import h.Hchat.ui.FeatureSettingsProvider
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Slider
-import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -50,7 +47,7 @@ internal fun FloatingChatTopBarMiuixPage(
     var topMargin by remember { mutableIntStateOf(initial.topMargin) }
     var sideMargin by remember { mutableIntStateOf(initial.sideMargin) }
 
-    val listState = rememberLazyListState()
+    val tabs = rememberSettingsTabs("基础设置", "玻璃效果", "尺寸间距")
     val scrollBehavior = MiuixScrollBehavior()
 
     PageScaffold(
@@ -59,18 +56,18 @@ internal fun FloatingChatTopBarMiuixPage(
         scrollBehavior = scrollBehavior,
         bottomBar = { BottomActionBar("返回", onBack) }
     ) { padding ->
-        LazyColumn(
+        SettingsTabColumn(
+            tabs = tabs,
+            showTabs = enabled,
             modifier = Modifier
                 .fillMaxSize()
                 .nestedScroll(scrollBehavior.nestedScrollConnection),
-            state = listState,
             contentPadding = PaddingValues(
                 top = padding.calculateTopPadding() + 8.dp,
                 bottom = padding.calculateBottomPadding() + 84.dp
             )
         ) {
-            item { SmallTitle(text = "基础设置") }
-            item {
+            if (!enabled || tabs.selectedIndex == 0) item {
                 SettingsCard {
                     SwitchRow(
                         checked = enabled,
@@ -112,12 +109,30 @@ internal fun FloatingChatTopBarMiuixPage(
                                 sp.edit().putBoolean(FloatingChatTopBarSettings.KEY_EXTEND_STATUS_BAR, it).apply()
                             }
                         )
+                        InsetDivider()
+                        ActionRow(
+                            title = "恢复默认样式",
+                            summary = "还原胶囊样式、状态栏、玻璃效果和尺寸间距",
+                            onClick = {
+                                FloatingChatTopBarSettings.resetVisualStyle(sp)
+                                separatedPills = FloatingChatTopBarSettings.DEFAULT_SEPARATED_PILLS
+                                extendStatusBar = FloatingChatTopBarSettings.DEFAULT_EXTEND_STATUS_BAR
+                                showAvatar = FloatingChatTopBarSettings.DEFAULT_SHOW_AVATAR
+                                glassEnabled = FloatingChatTopBarSettings.DEFAULT_GLASS
+                                blurRadius = FloatingChatTopBarSettings.DEFAULT_BLUR_RADIUS
+                                glassAlpha = FloatingChatTopBarSettings.DEFAULT_GLASS_ALPHA
+                                refraction = FloatingChatTopBarSettings.DEFAULT_REFRACTION
+                                dispersion = FloatingChatTopBarSettings.DEFAULT_DISPERSION
+                                cornerRadius = FloatingChatTopBarSettings.DEFAULT_CORNER_RADIUS
+                                topMargin = FloatingChatTopBarSettings.DEFAULT_TOP_MARGIN
+                                sideMargin = FloatingChatTopBarSettings.DEFAULT_SIDE_MARGIN
+                            }
+                        )
                     }
                 }
             }
 
-            if (enabled) {
-                item { SmallTitle(text = "玻璃效果") }
+            if (enabled && tabs.selectedIndex == 1) {
                 item {
                     SettingsCard {
                         SwitchRow(
@@ -200,8 +215,9 @@ internal fun FloatingChatTopBarMiuixPage(
                         }
                     }
                 }
+            }
 
-                item { SmallTitle(text = "尺寸与间距") }
+            if (enabled && tabs.selectedIndex == 2) {
                 item {
                     SettingsCard {
                         FloatingTopBarSliderRow(
@@ -240,25 +256,6 @@ internal fun FloatingChatTopBarMiuixPage(
                             },
                             onValueChangeFinished = {
                                 sp.edit().putInt(FloatingChatTopBarSettings.KEY_SIDE_MARGIN, sideMargin).apply()
-                            }
-                        )
-                        InsetDivider()
-                        ActionRow(
-                            title = "恢复默认样式",
-                            summary = "还原圆角、间距和玻璃参数",
-                            onClick = {
-                                FloatingChatTopBarSettings.resetVisualStyle(sp)
-                                separatedPills = FloatingChatTopBarSettings.DEFAULT_SEPARATED_PILLS
-                                extendStatusBar = FloatingChatTopBarSettings.DEFAULT_EXTEND_STATUS_BAR
-                                showAvatar = FloatingChatTopBarSettings.DEFAULT_SHOW_AVATAR
-                                glassEnabled = FloatingChatTopBarSettings.DEFAULT_GLASS
-                                blurRadius = FloatingChatTopBarSettings.DEFAULT_BLUR_RADIUS
-                                glassAlpha = FloatingChatTopBarSettings.DEFAULT_GLASS_ALPHA
-                                refraction = FloatingChatTopBarSettings.DEFAULT_REFRACTION
-                                dispersion = FloatingChatTopBarSettings.DEFAULT_DISPERSION
-                                cornerRadius = FloatingChatTopBarSettings.DEFAULT_CORNER_RADIUS
-                                topMargin = FloatingChatTopBarSettings.DEFAULT_TOP_MARGIN
-                                sideMargin = FloatingChatTopBarSettings.DEFAULT_SIDE_MARGIN
                             }
                         )
                     }
