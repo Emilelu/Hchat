@@ -15,7 +15,6 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.ArrayList
 import java.util.concurrent.CancellationException
-import java.util.concurrent.atomic.AtomicInteger
 
 class SkipMiniProgramVideoAdsFeature : LiveHookFeature(
     SkipMiniProgramVideoAdsSettings.PREFS_NAME,
@@ -53,9 +52,6 @@ class SkipMiniProgramVideoAdsFeature : LiveHookFeature(
         @Volatile private var compatHost: MiniProgramAdAndroidHost? = null
         @Volatile private var compatController: MiniProgramAdSkipController? = null
         @Volatile private var compatGeneration: Long = -1L
-        private val v8LogCount = AtomicInteger()
-        private val jniLogCount = AtomicInteger()
-        private val bridgeLogCount = AtomicInteger()
 
         @JvmStatic
         fun isEnabled(context: Context?): Boolean {
@@ -160,9 +156,6 @@ class SkipMiniProgramVideoAdsFeature : LiveHookFeature(
                     null
                 }
                 val result = if (rewritten != null) {
-                    if (bridgeLogCount.getAndIncrement() < 3) {
-                        HLog.i("$TAG 已缩短 MB 激励广告等待时长（兼容模式生效）")
-                    }
                     chain.proceed(arrayOf(chain.getArg(0), rewritten, chain.getArg(2), chain.getArg(3)))
                 } else {
                     chain.proceed()
@@ -421,9 +414,6 @@ class SkipMiniProgramVideoAdsFeature : LiveHookFeature(
                     0,
                     null
                 )
-                if (v8LogCount.getAndIncrement() < 3) {
-                    HLog.i("$TAG 已注入激励广告无弹窗拦截包装 (V8/$route)")
-                }
             }.onFailure { error ->
                 HLog.e("$TAG V8 注入激励广告拦截脚本失败 ($route): ${error.message}", error)
             }
@@ -476,16 +466,12 @@ class SkipMiniProgramVideoAdsFeature : LiveHookFeature(
                         return@intercept result
                     }
                     val path = chain.getArg(0) as? String
-                    val adapted = MiniProgramRewardedAdJsPatch.appendIfNeeded(
+                    MiniProgramRewardedAdJsPatch.appendIfNeeded(
                         path,
                         source,
                         enabled = true,
                         interceptPopup = isInterceptPopupEnabled(context)
-                    ) ?: return@intercept result
-                    if (jniLogCount.getAndIncrement() < 3) {
-                        HLog.i("$TAG 已附加激励广告拦截包装 (CommonBinding/string)")
-                    }
-                    adapted
+                    ) ?: result
                 }
                 hookedAny = true
             }
@@ -502,9 +488,6 @@ class SkipMiniProgramVideoAdsFeature : LiveHookFeature(
                         enabled = true,
                         interceptPopup = isInterceptPopupEnabled(context)
                     ) ?: return@intercept chain.proceed()
-                    if (jniLogCount.getAndIncrement() < 3) {
-                        HLog.i("$TAG 已附加激励广告拦截包装 (CommonBinding/eval)")
-                    }
                     chain.proceed(arrayOf(adapted, chain.getArg(1)))
                 }
                 hookedAny = true
@@ -545,9 +528,6 @@ class SkipMiniProgramVideoAdsFeature : LiveHookFeature(
                 put(output)
                 flip()
                 order(buffer.order())
-            }
-            if (jniLogCount.getAndIncrement() < 3) {
-                HLog.i("$TAG 已附加激励广告拦截包装 (CommonBinding/buffer)")
             }
             return if (buffer.isReadOnly) next.asReadOnlyBuffer().order(buffer.order()) else next
         }

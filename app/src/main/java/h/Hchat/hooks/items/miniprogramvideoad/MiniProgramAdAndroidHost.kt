@@ -72,7 +72,6 @@ internal class MiniProgramAdAndroidHost(
 
     override fun result(success: Boolean, reason: String) {
         val text = if (success) "激励广告跳过成功" else "激励广告跳过失败"
-        HLog.i("$TAG $text：${reason.take(240)}")
         if (!isActive()) return
         val display = Runnable {
             if (!isActive()) return@Runnable

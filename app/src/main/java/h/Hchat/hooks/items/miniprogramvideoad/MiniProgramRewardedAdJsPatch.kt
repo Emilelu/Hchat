@@ -224,7 +224,6 @@ $MARKER
     st.showing=true;
     var delay=typeof c.delayMs==="number"&&c.delayMs>=0?c.delayMs:@DELAY_MS@;
     showHint("已拦截激励广告");
-    try{console.info("[Hchat:MiniProgramVideoAds] 已拦截激励广告页呼出并直接回调 isEnded=true");}catch(_){}
     return Promise.resolve().then(function(){
      st.timer=setTimeout(function(){
       st.timer=null;
