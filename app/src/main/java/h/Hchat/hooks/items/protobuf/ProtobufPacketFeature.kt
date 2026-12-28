@@ -33,16 +33,18 @@ class ProtobufPacketFeature : BaseFeature() {
         }
     }
 
+    @Synchronized
     override fun onFeatureDestroy(context: FeatureContext) {
         DexInstallScheduler.cancel(ID)
+        ProtobufPacketRuntime.uninstall(installedHook)
+        installedHook = null
         ProtobufPacketSchedulerCoordinator.detach(scheduler)
         scheduler?.shutdown()
         scheduler = null
-        ProtobufPacketRuntime.uninstall(installedHook)
-        installedHook = null
     }
 
     private fun scheduleInstall(context: FeatureContext) {
+        val currentScheduler = scheduler ?: return
         DexInstallScheduler.schedule(ID, name(), stage = DexInstallScheduler.Stage.WARMUP) {
             try {
                 val prefs = HchatStorage.preferences(context.hostContext(), ProtobufPacketSettings.PREFS_NAME)
@@ -52,13 +54,13 @@ class ProtobufPacketFeature : BaseFeature() {
                     prefs,
                     ProtobufPacketFileLogger(context.hostContext())
                 )
-                val ok = hook.install()
-                if (ok) {
-                    installedHook = hook
+                synchronized(this) {
+                    if (scheduler !== currentScheduler || installedHook != null) return@schedule true
                     ProtobufPacketRuntime.install(hook)
-                    scheduler?.reload()
+                    installedHook = hook
                 }
-                ok
+                currentScheduler.reload()
+                true
             } catch (e: Throwable) {
                 logError("Protobuf 安装失败", e)
                 false
