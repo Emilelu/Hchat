@@ -238,15 +238,31 @@ private class HchatExtraHooker(
     private val messageDetailsColorListeners = MessageDetailsPreDrawQueue()
     private val messageDetailsBindStates = ThreadLocal<ArrayDeque<MessageDetailsBindState>>()
     private val messageDetailsBindTokens = WeakHashMap<View, Any>()
+    private data class HideAvatarConfig(
+        val privateSelf: Boolean,
+        val privateOther: Boolean,
+        val groupSelf: Boolean,
+        val groupOther: Boolean
+    ) {
+        fun isHidden(isSelf: Boolean, isGroup: Boolean): Boolean = when {
+            isGroup && isSelf -> groupSelf
+            isGroup -> groupOther
+            isSelf -> privateSelf
+            else -> privateOther
+        }
+
+        fun needsTalkerScope(): Boolean = (privateSelf != groupSelf) || (privateOther != groupOther)
+    }
+
+    private fun readHideAvatarConfig(): HideAvatarConfig = HideAvatarConfig(
+        privateSelf = HideChatAvatarSettings.hidePrivateSelf(hideAvatarPrefs),
+        privateOther = HideChatAvatarSettings.hidePrivateOther(hideAvatarPrefs),
+        groupSelf = HideChatAvatarSettings.hideGroupSelf(hideAvatarPrefs),
+        groupOther = HideChatAvatarSettings.hideGroupOther(hideAvatarPrefs)
+    )
+
     @Volatile private var messageDetailsConfig = readMessageDetailsConfig()
-    @Volatile private var hideSelfAvatar = hideAvatarPrefs.getBoolean(
-        HideChatAvatarSettings.KEY_HIDE_SELF,
-        HideChatAvatarSettings.DEFAULT_HIDE_SELF
-    )
-    @Volatile private var hideOtherAvatar = hideAvatarPrefs.getBoolean(
-        HideChatAvatarSettings.KEY_HIDE_OTHER,
-        HideChatAvatarSettings.DEFAULT_HIDE_OTHER
-    )
+    @Volatile private var hideAvatarConfig = readHideAvatarConfig()
     private val forwardedRecordTypes = ForwardedRecordTypeLabels(
         context,
         enabled = { messageDetailsConfig.enabled && "type" in messageDetailsConfig.tokens },
@@ -271,15 +287,8 @@ private class HchatExtraHooker(
         }
     }
     private val hideAvatarPrefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == HideChatAvatarSettings.KEY_HIDE_SELF || key == HideChatAvatarSettings.KEY_HIDE_OTHER) {
-            hideSelfAvatar = hideAvatarPrefs.getBoolean(
-                HideChatAvatarSettings.KEY_HIDE_SELF,
-                HideChatAvatarSettings.DEFAULT_HIDE_SELF
-            )
-            hideOtherAvatar = hideAvatarPrefs.getBoolean(
-                HideChatAvatarSettings.KEY_HIDE_OTHER,
-                HideChatAvatarSettings.DEFAULT_HIDE_OTHER
-            )
+        if (key in HideChatAvatarSettings.ALL_KEYS) {
+            hideAvatarConfig = readHideAvatarConfig()
             refreshAttachedMessageDetailsLayouts()
         }
     }
@@ -1158,7 +1167,16 @@ private class HchatExtraHooker(
         }
         val config = messageDetailsConfig
         val position = config.position
-        val configuredAvatarHidden = configuredAvatarHidden(details.isSelf)
+        val avatarTalker = if (hideAvatarConfig.needsTalkerScope()) {
+            details.talker.ifBlank {
+                nativeMessage?.let { readMessageString(it, "getTalker", "field_talker", "talker") }.orEmpty()
+            }.ifBlank {
+                WeChatApis.chatPage()?.currentTalker().orEmpty()
+            }
+        } else {
+            details.talker
+        }
+        val configuredAvatarHidden = configuredAvatarHidden(details.isSelf, avatarTalker)
         val hiddenAvatarBelowUsesBottom =
             configuredAvatarHidden && position == HchatExtraSettings.POSITION_AVATAR_BELOW
         val resolvedAvatarAnchor = if (hiddenAvatarBelowUsesBottom) {
@@ -2390,7 +2408,7 @@ private class HchatExtraHooker(
         } else {
             ""
         }
-        val talker = if (includeContent || "talker" in tokens) {
+        val talker = if (includeContent || "talker" in tokens || hideAvatarConfig.needsTalkerScope()) {
             readMessageString(message, "getTalker", "field_talker", "talker")
         } else {
             ""
@@ -3014,8 +3032,8 @@ private class HchatExtraHooker(
         return length.takeIf { it <= LV_BUFFER_STRING_MAX_LENGTH }
     }
 
-    private fun configuredAvatarHidden(isSelf: Boolean): Boolean {
-        return if (isSelf) hideSelfAvatar else hideOtherAvatar
+    private fun configuredAvatarHidden(isSelf: Boolean, talker: String?): Boolean {
+        return hideAvatarConfig.isHidden(isSelf, HideChatAvatarSettings.isGroupTalker(talker))
     }
 
     private fun messageRowRoot(view: View): View {

@@ -2557,6 +2557,10 @@ internal fun HideChatAvatarMiuixPage(
     onBack: () -> Unit
 ) {
     val sp = remember { HchatStorage.preferences(context, HideChatAvatarSettings.PREFS_NAME) }
+    var hidePrivateSelf by remember { mutableStateOf(HideChatAvatarSettings.hidePrivateSelf(sp)) }
+    var hidePrivateOther by remember { mutableStateOf(HideChatAvatarSettings.hidePrivateOther(sp)) }
+    var hideGroupSelf by remember { mutableStateOf(HideChatAvatarSettings.hideGroupSelf(sp)) }
+    var hideGroupOther by remember { mutableStateOf(HideChatAvatarSettings.hideGroupOther(sp)) }
     val listState = rememberLazyListState()
     val scrollBehavior = MiuixScrollBehavior()
 
@@ -2576,23 +2580,51 @@ internal fun HideChatAvatarMiuixPage(
                 bottom = padding.calculateBottomPadding() + 84.dp
             )
         ) {
-            item { SmallTitle(text = "聊天头像") }
+            item { SmallTitle(text = "私聊") }
             item {
                 SettingsCard {
                     SwitchRow(
-                        sp,
-                        HideChatAvatarSettings.KEY_HIDE_SELF,
-                        "隐藏自己的头像",
-                        "在群聊和私聊中隐藏自己发送消息的头像",
-                        HideChatAvatarSettings.DEFAULT_HIDE_SELF
+                        checked = hidePrivateSelf,
+                        title = "隐藏自己的头像",
+                        summary = "在私聊中隐藏自己发送消息的头像",
+                        onCheckedChange = {
+                            hidePrivateSelf = it
+                            sp.edit().putBoolean(HideChatAvatarSettings.KEY_HIDE_PRIVATE_SELF, it).apply()
+                        }
                     )
                     InsetDivider()
                     SwitchRow(
-                        sp,
-                        HideChatAvatarSettings.KEY_HIDE_OTHER,
-                        "隐藏对方的头像",
-                        "在群聊和私聊中隐藏对方发送消息的头像",
-                        HideChatAvatarSettings.DEFAULT_HIDE_OTHER
+                        checked = hidePrivateOther,
+                        title = "隐藏对方的头像",
+                        summary = "在私聊中隐藏对方发送消息的头像",
+                        onCheckedChange = {
+                            hidePrivateOther = it
+                            sp.edit().putBoolean(HideChatAvatarSettings.KEY_HIDE_PRIVATE_OTHER, it).apply()
+                        }
+                    )
+                }
+            }
+            item { SmallTitle(text = "群聊") }
+            item {
+                SettingsCard {
+                    SwitchRow(
+                        checked = hideGroupSelf,
+                        title = "隐藏自己的头像",
+                        summary = "在群聊中隐藏自己发送消息的头像",
+                        onCheckedChange = {
+                            hideGroupSelf = it
+                            sp.edit().putBoolean(HideChatAvatarSettings.KEY_HIDE_GROUP_SELF, it).apply()
+                        }
+                    )
+                    InsetDivider()
+                    SwitchRow(
+                        checked = hideGroupOther,
+                        title = "隐藏对方的头像",
+                        summary = "在群聊中隐藏其他群成员发送消息的头像",
+                        onCheckedChange = {
+                            hideGroupOther = it
+                            sp.edit().putBoolean(HideChatAvatarSettings.KEY_HIDE_GROUP_OTHER, it).apply()
+                        }
                     )
                 }
             }

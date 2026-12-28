@@ -3941,7 +3941,7 @@ internal fun featureSubSearchTerms(featureId: String): List<String> {
         MessageTextColorFeature.ID -> listOf("消息文本颜色", "文字颜色", "聊天气泡文字", "取色器", "浅色模式", "深色模式")
         HomeTextColorFeature.ID -> listOf("首页文字颜色", "标题颜色", "副标题颜色", "渐变文字", "微信首页", "通讯录", "发现", "我")
         ChatTimeStyleFeature.ID -> listOf("会话时间样式", "聊天时间", "微信时间", "自定义时间", "隐藏时间", "时间格式")
-        HideChatAvatarFeature.ID -> listOf("隐藏头像", "隐藏自己头像", "隐藏对方头像", "聊天头像", "群聊头像", "私聊头像")
+        HideChatAvatarFeature.ID -> listOf("隐藏头像", "隐藏自己头像", "隐藏对方头像", "聊天头像", "群聊头像", "私聊头像", "私聊隐藏头像", "群聊隐藏头像")
         CustomBottomBarFeature.ID -> listOf(
             "自定义底栏", "底部导航", "微信首页", "修改图标", "修改标题", "隐藏标题", "隐藏底栏"
         )
@@ -3958,7 +3958,7 @@ internal fun featureSubSearchTerms(featureId: String): List<String> {
             "加号面板", "表情面板", "表情加号分离", "独立胶囊"
         )
         FloatingChatTopBarFeature.ID -> listOf(
-            "悬浮聊天顶栏", "聊天顶栏", "顶栏", "标题栏", "会话头像", "顶栏头像", "Telegram", "TG", "液态玻璃",
+            "悬浮聊天顶栏", "聊天顶栏", "顶栏", "标题栏", "会话头像", "顶栏头像", "显示头像", "Telegram", "TG", "液态玻璃",
             "悬浮", "分离胶囊", "状态栏穿透", "圆角", "模糊半径", "折射强度", "边缘色散"
         )
         LiquidGlassMenuFeature.ID -> listOf(
