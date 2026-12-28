@@ -4733,7 +4733,7 @@ internal fun FeatureSettingsPage(
             provider = provider,
             key = HchatExtraSettings.KEY_SKIP_WEB_RISK,
             defaultValue = HchatExtraSettings.DEFAULT_SKIP_WEB_RISK,
-            summary = "跳过微信 WebView 高风险网页拦截提示",
+            summary = "跳过微信网页风险拦截与跳转确认提示，强制继续访问目标网页",
             onBack = onBack
         )
         QuickMarkReadFeature.ID -> QuickMarkReadMiuixPage(context, provider, onBack)
