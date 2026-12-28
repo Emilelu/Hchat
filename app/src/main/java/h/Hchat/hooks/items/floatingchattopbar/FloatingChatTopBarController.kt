@@ -389,6 +389,10 @@ internal class FloatingChatTopBarController(
             avatarBitmap = null
             titleAvatar = null
         }
+        if (!config.showAvatar) {
+            avatarBitmap = null
+            titleAvatar = null
+        }
         configState = config
         fastPathValid = false
         if (!config.enabled) {
@@ -935,8 +939,17 @@ internal class FloatingChatTopBarController(
                 val currentScroll = scrollTrackState
                 val refreshToken = backdropRefreshToken
                 val talker = currentTalker
-                LaunchedEffect(talker, currentSource, refreshToken) {
-                    if (talker.isBlank()) return@LaunchedEffect
+                val showAvatar = cfg.showAvatar
+                LaunchedEffect(talker, showAvatar, currentSource, refreshToken) {
+                    if (!showAvatar || talker.isBlank()) {
+                        if (avatarBitmap != null || titleAvatar != null) {
+                            avatarBitmap = null
+                            titleAvatar = null
+                            fastPathValid = false
+                            scheduleLayoutSync()
+                        }
+                        return@LaunchedEffect
+                    }
                     val image = try {
                         loadTitleAvatar(talker)
                     } catch (cancelled: CancellationException) {
@@ -945,7 +958,7 @@ internal class FloatingChatTopBarController(
                         HLog.e("悬浮聊天顶栏加载头像失败", error)
                         null
                     }
-                    if (destroyed || sourceViewState !== currentSource || currentTalker != talker || image === avatarBitmap) {
+                    if (destroyed || !configState.showAvatar || sourceViewState !== currentSource || currentTalker != talker || image === avatarBitmap) {
                         return@LaunchedEffect
                     }
                     avatarBitmap = image
@@ -968,7 +981,7 @@ internal class FloatingChatTopBarController(
                         opaqueBackgroundColor = fallbackBg,
                         refreshToken = refreshToken,
                         capsules = capsules,
-                        avatar = titleAvatar,
+                        avatar = if (showAvatar) titleAvatar else null,
                         config = cfg,
                         isDark = isDark
                     )
@@ -2002,6 +2015,7 @@ internal class FloatingChatTopBarController(
                 availLeft = minLeft + hPad,
                 availRight = maxRight - hPad,
                 pillHeight = pillHeight,
+                showAvatarEnabled = config.showAvatar,
                 density = density
             )
         } else null
@@ -2046,7 +2060,7 @@ internal class FloatingChatTopBarController(
         val canCommitCapsules = !toolbarPaddingMutatedThisPass ||
             skippedPreDrawForTitleAlignCount >= MAX_PRE_DRAW_SKIPS
         if (!canCommitCapsules) return pillBottom
-        val bitmap = avatarBitmap
+        val bitmap = if (config.showAvatar) avatarBitmap else null
         titleAvatar = if (bitmap != null && title != null && title.avatarSize > 0) {
             val top = pillTop + (pillHeight - title.avatarSize) / 2
             TitleAvatar(bitmap, IntOffset(title.left, top), title.avatarSize)
@@ -2082,6 +2096,7 @@ internal class FloatingChatTopBarController(
         availLeft: Int,
         availRight: Int,
         pillHeight: Int,
+        showAvatarEnabled: Boolean,
         density: Float
     ): TitleSpan? {
         if (customRoot !is RelativeLayout && customRoot !is FrameLayout) return null
@@ -2096,7 +2111,7 @@ internal class FloatingChatTopBarController(
         // name readable first, even if the unread badge or extra menu actions grow.
         val size = minOf((28f * density).roundToInt(), pillHeight - (8f * density).roundToInt())
         val gap = (6f * density).roundToInt()
-        val showAvatar = avatarBitmap != null && corridorWidth >= minTextWidth + size + gap
+        val showAvatar = showAvatarEnabled && avatarBitmap != null && corridorWidth >= minTextWidth + size + gap
         val avatarSize = if (showAvatar) size else 0
         val avatarSpace = if (showAvatar) size + gap else 0
         val textWidth = estimateNaturalTitleWidth(centerContainer)

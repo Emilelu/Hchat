@@ -40,6 +40,7 @@ internal fun FloatingChatTopBarMiuixPage(
     var enabled by remember { mutableStateOf(initial.enabled) }
     var separatedPills by remember { mutableStateOf(initial.separatedPills) }
     var extendStatusBar by remember { mutableStateOf(initial.extendStatusBar) }
+    var showAvatar by remember { mutableStateOf(initial.showAvatar) }
     var glassEnabled by remember { mutableStateOf(initial.glassEnabled) }
     var blurRadius by remember { mutableIntStateOf(initial.blurRadius) }
     var glassAlpha by remember { mutableIntStateOf(initial.glassAlpha) }
@@ -74,13 +75,23 @@ internal fun FloatingChatTopBarMiuixPage(
                     SwitchRow(
                         checked = enabled,
                         title = "启用悬浮聊天顶栏",
-                        summary = "在悬浮胶囊中显示会话头像和名称，消息可从下方滑过",
+                        summary = "在悬浮胶囊中显示会话标题，消息可从下方滑过",
                         onCheckedChange = {
                             enabled = it
                             sp.edit().putBoolean(FloatingChatTopBarSettings.KEY_ENABLE, it).apply()
                         }
                     )
                     if (enabled) {
+                        InsetDivider()
+                        SwitchRow(
+                            checked = showAvatar,
+                            title = "显示会话头像",
+                            summary = "在会话名称左侧显示当前会话头像，关闭后仅显示名称",
+                            onCheckedChange = {
+                                showAvatar = it
+                                sp.edit().putBoolean(FloatingChatTopBarSettings.KEY_SHOW_AVATAR, it).apply()
+                            }
+                        )
                         InsetDivider()
                         SwitchRow(
                             checked = separatedPills,
@@ -239,6 +250,7 @@ internal fun FloatingChatTopBarMiuixPage(
                                 FloatingChatTopBarSettings.resetVisualStyle(sp)
                                 separatedPills = FloatingChatTopBarSettings.DEFAULT_SEPARATED_PILLS
                                 extendStatusBar = FloatingChatTopBarSettings.DEFAULT_EXTEND_STATUS_BAR
+                                showAvatar = FloatingChatTopBarSettings.DEFAULT_SHOW_AVATAR
                                 glassEnabled = FloatingChatTopBarSettings.DEFAULT_GLASS
                                 blurRadius = FloatingChatTopBarSettings.DEFAULT_BLUR_RADIUS
                                 glassAlpha = FloatingChatTopBarSettings.DEFAULT_GLASS_ALPHA
