@@ -1334,9 +1334,9 @@ PageScaffold(...) { padding ->
 
 `game_emoji_result` 位于实用页签的 `杂项` 分组，提供两个互斥模式：`使用固定结果` 按设置直接改写骰子点数和猜拳结果，`发送时选择` 在点击微信骰子或猜拳表情后用模块 Miuix 弹窗选择本次结果；两个模式都关闭时完全保留微信原逻辑。取消选择不会发送本次游戏表情，弹窗不可用时回退为微信原结果。
 
-运行时复用公共表情 API 已定位的 `NetSceneUploadEmoji: msgId` 发送方法，只处理 `EmojiInfo` 中名称、协议内容或 md5 明确属于 `dice` / `jsb` 的对象。骰子按 `gameext type=2` 使用内容值 `4~9` 表示 `1~6` 点，猜拳按 `gameext type=1` 使用内容值 `1~3` 表示剪刀、石头、布；发送对象直接沿用微信本次调用的 `talker` 和其它参数，不额外推断当前会话。
+微信 8.0.80（3220）和 8.0.81（3240）的聊天表情入口可直接提交 `SendEmojiTask`。功能复用 `DexFinder` 已缓存的 `emojiManagerSendMethod` 和 `emojiSendMethod`，在表情管理器中用与旧发送器同参的布尔方法确认任务分流，再定位省去 `MsgIdTalker` 参数的唯一 `void` 上传方法（`uploadEmoji: use SendEmojiTask`）。在分流前处理游戏表情，同时覆盖直接调用 `NetSceneUploadEmoji: msgId` 的旧路径。弹窗重放沿用原方法、接收者、会话和引用参数，同一线程回退或重放时按 `EmojiInfo` 对象身份去重。
 
-发送方法已用 DexClub 横向确认：`8.0.49` 到 `8.0.76` 均为 `void(String, EmojiInfo, ...)`，后续参数数量和类型随版本变化但前两项稳定；`EmojiInfo` 的游戏目录 `50`、`field_md5`、`field_size`、`field_content`、`field_name` 等持久化字段，以及按 `jsb` / `dice` 名称读取内置资源的规则在 `8.0.49` 与 `8.0.76` 两端一致。功能不得写死 `hp.t`、`os1.h` 等单版本混淆类名。
+已用 dexsql 核对 8.0.49、8.0.58、8.0.66、8.0.68、8.0.72、8.0.74、8.0.76、8.0.77、8.0.78、8.0.80、8.0.81 的聊天调用链及表情字段。只识别内置名称、MD5 或 `gameext` 内容匹配的游戏表情。按 `assets/custom_emoji/manifest.xml` 写入目录和分组，猜拳为 `49`（`type=1`，`content=1~3` 对应剪刀、石头、布），骰子为 `50`（`type=2`，`content=4~9` 对应 1~6 点）。安装时在后台读取当前微信 `drawable` 资源的字节数，供发送时填写 `field_size`。
 
 ## Release 构建
 
