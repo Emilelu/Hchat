@@ -1950,6 +1950,7 @@ WeChatApis.runtime().tasks().runThrottled("example_rate:$talker", 3000) {
 
 高频或需要热重载交接的内置 Hook 使用 `HookRegistry.get().intercept(method, id) { chain -> … }`。ID 在同一目标、同一优先级内必须稳定且区分功能；重复注册只保留最新回调。这条路径使用框架的 `PROTECTIVE` 异常模式。只读时直接调用 `chain.proceed()`，需要改参时再复制参数；下游抛错不能重试。
 
+- 从 `MethodHook` 迁移时，检查旧后置回调是否依赖成功结果。消息文字颜色、群成员头衔和长按菜单液态玻璃的后置处理放入 `finally`，单独捕获回调错误，让下游的返回值或原异常继续传递。依赖有效返回值的回调在 `proceed()` 成功后执行。
 - `FeatureManager` 使用 `withOwner` 关联同步安装，`DexInstallScheduler` 在后台安装时恢复归属；自行启动的线程不会自动继承归属。无归属的命名 Hook 按 ID 前缀归组，其余归入共享入口。
 - `LiveHookFeature` 仅用于不依赖共享任务的简单功能。去除朋友圈广告、解除状态词长度限制、跳过小程序视频广告在完整主进程监听各自的 FastKV 开关，关闭时按归属卸载，销毁时注销监听，过期代次禁止重新安装。已有页面内容不会回滚，其他进程不会同步安装。
 - `HookMonitor` 保护 `MethodHook` 的前置和后置回调。同一句柄的回调在 10 秒内累计抛错 5 次后，该 Hook 直通 30 秒。原方法抛出的异常不计为回调失败。
