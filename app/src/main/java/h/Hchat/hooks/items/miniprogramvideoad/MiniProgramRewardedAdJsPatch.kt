@@ -65,32 +65,6 @@ $MARKER
    var c=g[CFG_KEY];
    return c&&typeof c==="object"?c:{enabled:false,interceptPopup:false,delayMs:@DELAY_MS@};
   };
-  var toastFn=null;
-  var captureToast=function(){
-   if(toastFn)return toastFn;
-   try{
-    var getter=typeof g.getAdGlobalVar==="function"?g.getAdGlobalVar:(g.WeixinJSBridge&&typeof g.WeixinJSBridge.getAdGlobalVar==="function"?g.WeixinJSBridge.getAdGlobalVar:null);
-    if(getter){
-     var env=getter();
-     if(env&&env.__appServiceSDKAD__&&typeof env.__appServiceSDKAD__.showToast==="function"){
-      toastFn=function(title){try{env.__appServiceSDKAD__.showToast({title:title,icon:"none",duration:1200});}catch(_){}};
-      return toastFn;
-     }
-     if(env&&env.WeixinJSBridge&&typeof env.WeixinJSBridge.invoke==="function"){
-      toastFn=function(title){try{env.WeixinJSBridge.invoke("showToast",{title:title,icon:"none",duration:1200},function(){});}catch(_){}};
-      return toastFn;
-     }
-    }
-   }catch(_){}
-   try{
-    if(g.WeixinJSBridge&&typeof g.WeixinJSBridge.invoke==="function"){
-     toastFn=function(title){try{g.WeixinJSBridge.invoke("showToast",{title:title,icon:"none",duration:1200},function(){});}catch(_){}};
-    }
-   }catch(_){}
-   return toastFn;
-  };
-  captureToast();
-  var showHint=function(title){try{var fn=captureToast();if(fn)fn(title);}catch(_){}};
   var isPatchedFn=function(fn){
    if(!fn)return false;
    if(patchedFns&&patchedFns.has(fn))return true;
@@ -223,7 +197,6 @@ $MARKER
     }
     st.showing=true;
     var delay=typeof c.delayMs==="number"&&c.delayMs>=0?c.delayMs:@DELAY_MS@;
-    showHint("已拦截激励广告");
     return Promise.resolve().then(function(){
      st.timer=setTimeout(function(){
       st.timer=null;

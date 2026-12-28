@@ -6,7 +6,6 @@ import android.content.Context
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.widget.Toast
 import h.Hchat.hooks.core.HookRegistry
 import h.Hchat.utils.HLog
 import java.lang.ref.WeakReference
@@ -70,19 +69,7 @@ internal class MiniProgramAdAndroidHost(
         }
     }
 
-    override fun result(success: Boolean, reason: String) {
-        val text = if (success) "激励广告跳过成功" else "激励广告跳过失败"
-        if (!isActive()) return
-        val display = Runnable {
-            if (!isActive()) return@Runnable
-            runCatching { Toast.makeText(application, text, Toast.LENGTH_SHORT).show() }
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            display.run()
-        } else {
-            main.post(display)
-        }
-    }
+    override fun result(success: Boolean, reason: String) = Unit
 
     fun dispose() {
         if (!active) return
