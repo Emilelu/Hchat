@@ -2174,3 +2174,15 @@ DexClub 横向核验如下，表内混淆名称仅作 APK 证据，运行时代�
 杂项中的“登录版本兼容”默认开启且在 `TermsGate` 协议同意前即放行加载，开启时仅修改 manualauth、secmanualauth、autoauth 和 secautoauth 认证请求的 BaseRequest.clientVersion，关闭开关后恢复微信原始版本号，其它网络请求继续使用微信原始版本号。当前伪装值来自本机微信 8.0.81 APK（versionCode 3240，客户端版本 0x28005131）。
 
 8.0.49 与 8.0.81 APK 的 dexsql 证据确认 manualauth / secmanualauth CGI 类型分别为 0x2bd / 0xfc，autoauth / secautoauth 分别为 0x2be / 0x2fb。两版的 fillBaseReq 都在认证请求序列化前写入 BaseRequest.clientVersion，并从请求对象读取 getType()。功能通过 `fillBaseReq` 方法名与 `summerauths check cgi` 子串联合定位并校验父类/接口方法签名，筛选四种认证 CGI 替换版本号，定位结果按微信运行时身份缓存。已在真机微信 8.0.49 验证生效。
+
+## Protobuf 抓包与自定义发包兼容修复（8.0.81）
+
+- 娱乐分组的 `抓包和自定义发包`（`protobuf_packet`）完成微信 `8.0.81` 字节码核验与发包链路修复（同时核验 `8.0.49`）：
+  - **`NewSendMsgReq` 定位**：不再仅按 `RequestProtoBuf + 2 字段(int, LinkedList)` 宽泛匹配（8.0.81 误命中 `ModifyContactLabelListRequest` 638，8.0.49 亦会误命中其它 2 字段请求）；改为基于 `/cgi-bin/micromsg-bin/newsendmsg` 类锚点与方法调用 `<init>()` 锚点联合校验 `int + LinkedList` 两个非静态字段与 `parseFrom(byte[])`，分别唯一定位到 `8.0.81` `Lci5/gb6;` 与 `8.0.49` `Lf64/n35;`。
+  - **通用响应壳 `GenericResp` 与原始请求壳 `RawReq`**：`findGenericRespClass` 限定直接继承 `protobufBaseClass`、0 非静态字段、0 接口且具备无参构造与 `op(int, Object[]): int`（匹配 `8.0.81` `Lci5/wq;` 与 `8.0.49` `Lf64/c90;`），避免误选含字段类导致 `fromProtoBuf` 异常或实现响应接口在无 `BaseResponse` CGI 上空指针；`findRawReqClass` 校验继承 `protobufBaseClass` 并优先选取 `BaseRequest == null` 时 `toByteArray()` 安全的实现（`8.0.81` `com.tencent.mm.plugin.pb` / `gl.s9`、`8.0.49` `oo0.s8`）。
+  - **通用发包回调隔离与队列清理**：`DexFinder` 通过 `NetSceneQueue` 定位其通知分发方法 `protobufSceneNotifyMethod`（`8.0.81` `modelbase.t1.b`、`8.0.49` `modelbase.p1.b`），单点拦截通用发包对业务监听器与 Mvvm 观察者的分发，不再 Hook `NetSceneQueue.onSceneEnd` 本身，保证 `runningQueue` 清理、`8.0.81` `m2` 桶并发计数释放与 `waitingQueue` 推进正常执行；兜底扫描亦显式排除 `NetSceneQueue` 与抽象方法。`DexFinder` 通过 `protobuf.locator.version = 2` 自动对旧版缓存执行单模块刷新。
+  - **发包配置与路由顺序**：`ProtobufGenericSender` 移除向 `CommReqResp$Builder` 误写的 `l = 1`（`newExtFlags`）与 `n = body`（`transHeader`）；校验 `parseFrom` 失败与队列返回 `null` 并准确回传失败状态；提取响应字节按 `initialProtobufBytes -> getData -> toByteArray` 兼容 `8.0.81` 与 `8.0.49`。`ProtobufPacketHook` 限制原生场景构造仅用于红包/`mmpay-bin/` 请求（避免截走 `522` 等普通 CGI），调整为优先通用发包、未就绪时再回退同类快照重放，并在重放前复位 `NetSceneBase.limit / isCanceled / hasCallbackToQueue`。
+- **发送 AppMsg XML 兼容（`8.0.49` / `8.0.81`）**：
+  - `DexFinder.isSendXmlAppMsgMethod` 与 `WeChatMessageApi.buildSendAppMsgArgs` 扩展支持 `8.0.81` 新增的 14 参数 `AppMsgLogic.sendAppMsg`（`k0.R`，尾部 `String, String` 传 `null, ""`，与 `k0.Q` 委托一致），并新增 `send.xml.locator.version = 2` 自动刷新旧缓存。
+  - `WeChatMessageApi.sendAppMsgXml` 在调用微信 `AppMsgLogic` 前清洗解析后 `AppMsgContent` 的 `android.util.Pair` 字段（8.0.49 `pe0/q.r2`、8.0.81 `oz0/r.w2`），将 `null` 或缺省 `first/second` 补齐为 `""`，修复 `<type>53</type>` 且不含 `<extinfo><solitaire_info>` 的 XML 在微信序列化时触发 `NullPointerException` 的问题；调用入口改用 `invokeOrThrow` 暴露真实异常而非吞掉后输出 `AppMsgLogic返回 null`。
+- 核验范围：已完成本机微信 `8.0.49` 与 `8.0.81` APK 的 `dexsql` 静态字节码核验、Gradle Release 离线编译及 JVM 回归测试（其余版本因本机无 APK 未覆盖）；实际发包、XML 发送与服务端回包表现仍需真机安装验证。

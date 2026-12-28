@@ -21,6 +21,7 @@ import h.Hchat.utils.KavaReflector;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -886,14 +887,15 @@ public final class WeChatMessageApi {
                 log("发送XML失败: 微信解析AppMsg失败");
                 return false;
             }
+            sanitizeAppMessageForSend(appMessage);
 
             String msgSource = extractMsgSource(xml);
             Object[] args = buildSendAppMsgArgs(sendMethod, appMessage, talker, xml, msgSource);
-            if (args.length == 12 && args[9] == null) {
+            if (args.length >= 12 && args[9] == null) {
                 log("发送XML失败: MsgIdTalker参数创建失败");
                 return false;
             }
-            Object result = KavaReflector.invoke(sendMethod, null, args);
+            Object result = KavaReflector.invokeOrThrow(sendMethod, null, args);
             boolean success = isSuccessfulPair(result);
             if (!success) {
                 log("发送XML失败: AppMsgLogic返回 " + pairToString(result));
@@ -901,9 +903,35 @@ public final class WeChatMessageApi {
                 dispatchLocalSend(talker, xml, MESSAGE_TYPE_APP_XML, msgSource);
             }
             return success;
-        } catch (Throwable e) {
-            log("发送XML异常: " + e.getMessage());
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            log("发送XML异常: " + cause.getClass().getSimpleName() + ": " + cause.getMessage());
             return false;
+        } catch (Throwable e) {
+            log("发送XML异常: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+            return false;
+        }
+    }
+
+    static void sanitizeAppMessageForSend(Object appMessage) {
+        if (appMessage == null) return;
+        Class<?> cur = appMessage.getClass();
+        while (cur != null && cur != Object.class) {
+            for (Field field : KavaReflector.declaredFields(cur)) {
+                if (KavaReflector.isStatic(field) || field.getType() != Pair.class) continue;
+                Object current = KavaReflector.readField(field, appMessage);
+                if (current == null) {
+                    KavaReflector.writeField(field, appMessage, new Pair<>("", ""));
+                } else if (current instanceof Pair) {
+                    Pair<?, ?> pair = (Pair<?, ?>) current;
+                    if (pair.first == null || pair.second == null) {
+                        Object first = pair.first != null ? pair.first : "";
+                        Object second = pair.second != null ? pair.second : "";
+                        KavaReflector.writeField(field, appMessage, new Pair<>(first, second));
+                    }
+                }
+            }
+            cur = cur.getSuperclass();
         }
     }
 
@@ -959,10 +987,14 @@ public final class WeChatMessageApi {
 
         if (params.length == 10) {
             args[9] = 0L;
-        } else if (params.length == 12) {
+        } else if (params.length == 12 || params.length == 14) {
             args[9] = newMsgIdTalker(params[9], talker);
             args[10] = false;
             args[11] = "";
+            if (params.length == 14) {
+                args[12] = null;
+                args[13] = "";
+            }
         }
         return args;
     }
