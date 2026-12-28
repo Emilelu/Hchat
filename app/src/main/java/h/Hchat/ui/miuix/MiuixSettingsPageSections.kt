@@ -13029,6 +13029,7 @@ internal fun ProtobufPacketMiuixPage(
     onBack: () -> Unit
 ) {
     val sp = remember { HchatStorage.preferences(context, ProtobufPacketSettings.PREFS_NAME) }
+    val scheduleStore = remember(sp) { h.Hchat.hooks.items.protobuf.ProtobufScheduledTaskStore(sp) }
     var blockTypes by remember {
         mutableStateOf(sp.getString(
             ProtobufPacketSettings.KEY_BLOCK_TYPES,
@@ -13065,30 +13066,89 @@ internal fun ProtobufPacketMiuixPage(
             ProtobufPacketSettings.DEFAULT_SEND_PAYLOAD
         ) ?: ProtobufPacketSettings.DEFAULT_SEND_PAYLOAD)
     }
-    val tabs = rememberSettingsTabs("抓包", "自定义发包")
+    var scheduleEnabled by remember { mutableStateOf(scheduleStore.isEnabled()) }
+    var scheduledTasks by remember { mutableStateOf(scheduleStore.tasks()) }
+    var editingTask by remember { mutableStateOf<h.Hchat.hooks.items.protobuf.ProtobufScheduledTask?>(null) }
+    var editingExisting by remember { mutableStateOf(false) }
+    val tabs = rememberSettingsTabs("抓包", "自定义发包", "定时发包")
+
+    androidx.compose.runtime.DisposableEffect(scheduleStore) {
+        val mainHandler = Handler(Looper.getMainLooper())
+        val listener: () -> Unit = {
+            mainHandler.post {
+                scheduleEnabled = scheduleStore.isEnabled()
+                scheduledTasks = scheduleStore.tasks()
+            }
+        }
+        h.Hchat.hooks.items.protobuf.ProtobufPacketSchedulerCoordinator.addChangeListener(listener)
+        onDispose {
+            h.Hchat.hooks.items.protobuf.ProtobufPacketSchedulerCoordinator.removeChangeListener(listener)
+        }
+    }
+
+    val currentEditing = editingTask
+    if (currentEditing != null) {
+        ProtobufScheduledTaskEditorPage(
+            context = context,
+            initialTask = currentEditing,
+            isEditing = editingExisting,
+            store = scheduleStore,
+            onBack = { editingTask = null },
+            onSaved = {
+                scheduleEnabled = scheduleStore.isEnabled()
+                scheduledTasks = scheduleStore.tasks()
+                editingTask = null
+            }
+        )
+        return
+    }
+
     val scrollBehavior = MiuixScrollBehavior()
+
+    fun openNewScheduleFromEditor() {
+        val parsedType = cgiId.trim().toIntOrNull()?.takeIf { it > 0 }
+            ?: ProtobufPacketSettings.DEFAULT_SEND_TYPE.toInt()
+        editingExisting = false
+        editingTask = h.Hchat.hooks.items.protobuf.ProtobufScheduledTask(
+            uri = uri.trim().ifBlank { ProtobufPacketSettings.DEFAULT_SEND_URI },
+            cgiId = parsedType,
+            funcId = funcId.trim().toIntOrNull()?.coerceAtLeast(0) ?: 0,
+            routeId = routeId.trim().toIntOrNull()?.coerceAtLeast(0) ?: 0,
+            payload = payload,
+            triggerAtMillis = System.currentTimeMillis() + 60_000L
+        )
+    }
 
     PageScaffold(
         title = provider.title(),
         largeTitle = provider.title(),
         scrollBehavior = scrollBehavior,
         bottomBar = {
-            BottomActionBar(
-                primaryText = "保存设置",
-                onPrimaryClick = {
-                    sp.edit()
-                        .putString(ProtobufPacketSettings.KEY_BLOCK_TYPES, blockTypes)
-                        .putString(ProtobufPacketSettings.KEY_SEND_URI, uri.trim())
-                        .putString(ProtobufPacketSettings.KEY_SEND_TYPE, cgiId.trim())
-                        .putString(ProtobufPacketSettings.KEY_SEND_FUNC_ID, funcId.trim())
-                        .putString(ProtobufPacketSettings.KEY_SEND_ROUTE_ID, routeId.trim())
-                        .putString(ProtobufPacketSettings.KEY_SEND_PAYLOAD, payload)
-                        .apply()
-                    Toast.makeText(context, "设置已保存", Toast.LENGTH_SHORT).show()
-                },
-                secondaryText = "返回",
-                onSecondaryClick = onBack
-            )
+            if (tabs.selectedIndex == 2) {
+                BottomActionBar(
+                    primaryText = "新增定时",
+                    onPrimaryClick = { openNewScheduleFromEditor() },
+                    secondaryText = "返回",
+                    onSecondaryClick = onBack
+                )
+            } else {
+                BottomActionBar(
+                    primaryText = "保存设置",
+                    onPrimaryClick = {
+                        sp.edit()
+                            .putString(ProtobufPacketSettings.KEY_BLOCK_TYPES, blockTypes)
+                            .putString(ProtobufPacketSettings.KEY_SEND_URI, uri.trim())
+                            .putString(ProtobufPacketSettings.KEY_SEND_TYPE, cgiId.trim())
+                            .putString(ProtobufPacketSettings.KEY_SEND_FUNC_ID, funcId.trim())
+                            .putString(ProtobufPacketSettings.KEY_SEND_ROUTE_ID, routeId.trim())
+                            .putString(ProtobufPacketSettings.KEY_SEND_PAYLOAD, payload)
+                            .apply()
+                        Toast.makeText(context, "设置已保存", Toast.LENGTH_SHORT).show()
+                    },
+                    secondaryText = "返回",
+                    onSecondaryClick = onBack
+                )
+            }
         }
     ) { padding ->
         SettingsTabColumn(
@@ -13164,7 +13224,50 @@ internal fun ProtobufPacketMiuixPage(
                             }
                         }
                     }
+                    InsetDivider()
+                    ActionRow("存为定时发包", "将当前 URI、Type 和 JSON 载荷带入定时发包任务") {
+                        tabs.selectedIndex = 2
+                        openNewScheduleFromEditor()
+                    }
                 }
+            }
+            if (tabs.selectedIndex == 2) {
+                protobufScheduleTabItems(
+                    scheduleEnabled = scheduleEnabled,
+                    tasks = scheduledTasks,
+                    onScheduleEnabledChange = { checked ->
+                        scheduleEnabled = checked
+                        scheduleStore.setEnabled(checked)
+                        h.Hchat.hooks.items.protobuf.ProtobufPacketSchedulerCoordinator.reload()
+                    },
+                    onToggleTask = { task, checked ->
+                        val now = System.currentTimeMillis()
+                        if (checked &&
+                            task.scheduleMode == h.Hchat.hooks.items.protobuf.ProtobufScheduledTask.MODE_ONCE &&
+                            task.triggerAtMillis <= now
+                        ) {
+                            Toast.makeText(context, "该单次任务时间已过，请先点编辑重新选择时间", Toast.LENGTH_SHORT).show()
+                            editingExisting = true
+                            editingTask = task.copy(enabled = true, triggerAtMillis = now + 60_000L)
+                            return@protobufScheduleTabItems
+                        }
+                        val resetSent = checked &&
+                            task.scheduleMode == h.Hchat.hooks.items.protobuf.ProtobufScheduledTask.MODE_INTERVAL &&
+                            task.maxCount > 0 &&
+                            task.sentCount >= task.maxCount
+                        val updated = task.copy(
+                            enabled = checked,
+                            sentCount = if (resetSent) 0 else task.sentCount
+                        )
+                        scheduleStore.upsertTask(updated)
+                        scheduledTasks = scheduleStore.tasks()
+                        h.Hchat.hooks.items.protobuf.ProtobufPacketSchedulerCoordinator.reload()
+                    },
+                    onEditTask = { task ->
+                        editingExisting = true
+                        editingTask = task
+                    }
+                )
             }
         }
     }
