@@ -293,7 +293,9 @@ Protobuf 抓包复用 `ProtobufPacketHook` 的唯一网络入口，通过 `onPro
 
 插件列表里的单插件开关必须实时生效：新插件默认关闭，打开时立刻执行对应目录的 `main.java`，关闭时立刻卸载对应插件。加载失败时自动关闭该插件，Toast 文案固定为 `加载[插件名]失败，已自动关闭`，不要在 Toast 里显示完整异常。插件加载失败必须写入当前插件目录的 `log.txt`，内容保留异常类型和简短 message，不写完整堆栈。`log(...)` 必须写入当前插件目录的 `log.txt`，并同步输出到 LSPosed 日志；`toast(...)` 自动带上当前插件名前缀。
 
-脚本运行时默认导入 `XposedInterface`、`MethodHook`、`KavaReflector`，并注入对应的 `XposedInterfaceClass`、`MethodHookClass`、`KavaReflectorClass`。这些是类引用，不是框架实例。使用 `findClass(className)`、`hookBefore(member, callback)`、`hookAfter(member, callback)`、`hookReplace(member, callback)`、`unhook(handle)` 管理 Hook。回调参数为模块的 `MethodHook.MethodHookParam`，不再提供旧版框架类。
+脚本运行时默认导入 `XposedInterface`、`MethodHook`、`KavaReflector`，并注入对应的 `XposedInterfaceClass`、`MethodHookClass`、`KavaReflectorClass`。脚本通过全局函数管理 Hook。每个解释器使用独立的 `ScriptHooks`，加载失败、关闭和重载时统一释放句柄。普通前置、后置与替换回调使用 `MethodHook.MethodHookParam`，链式拦截与批量拦截使用 API 102 的 `Chain`。
+
+兼容的 BeanShell 脚本可以继续使用 `de.robv.android.xposed` 包中的 `XposedBridge`、`XposedHelpers`、`XC_MethodHook` 和 `XC_MethodReplacement`。四个简名和对应的 `XposedBridgeClass`、`XposedHelpersClass`、`XC_MethodHookClass`、`XC_MethodReplacementClass` 已注入。兼容层通过解释器的类名映射、静态调用接收对象和匿名回调工厂适配旧脚本。支持范围见 `docs/SCRIPT_PLUGIN_API.md`。
 
 脚本支持调用模块共享 DexKit，不要在脚本里自行初始化 DexKit。运行时会注入 `dexKit`、`dexKitBridge`、`dexFinder`、`dexBridgeHolder`，以及 `DexKitBridgeClass`、`DexFinderClass`、`DexBridgeHolderClass`。WA 风格简化函数包括 `findClassList(usingStrings)` 和 `findMemberList(usingStrings)`，参数兼容 WA 常见的 `{"keyword"}` 大括号数组、字符串、数组、`Object[]` 或 `List`；返回值分别是可直接使用的 `Class<?>` 列表和可直接配合 `hookBefore/hookAfter` 的 `Member` 列表。`findMemberList` 会同时收集方法命中和类命中的构造函数/方法，尽量保持旧 WA 插件不改写即可迁移。
 
@@ -852,7 +854,7 @@ Object text = invokeMethod("hello", "substring", 2, new Object[]{1, 3});
 Object builder = createInstance(StringBuilder.class, 1, new Object[]{"Hchat"});
 ```
 
-通过 `hookBefore`、`hookAfter`、`hookReplace` 注册的 Hook 会在插件关闭或加载失败时自动清理。提前释放时使用 `unhook(handle)`，以便同时移除插件和注册表中的引用。反射使用 `KavaReflector`；DexKit 只能使用模块共享实例，不要在脚本里自行初始化。
+脚本全局 Hook 接口和旧版兼容接口在插件关闭、重载或加载失败时自动清理。提前释放时使用 `unhook(handle)`，以便同时移除插件和注册表中的引用。反射使用 `KavaReflector`；DexKit 只能使用模块共享实例，不要在脚本里自行初始化。
 
 ### 脚本插件 API 范围
 
@@ -939,7 +941,7 @@ Agent 生成请求使用 OpenAI 兼容的 SSE 流式响应，聊天页会实时�
    - `sendShareCard(String talker, String wxid)` 按 WA 同款签名发送联系人名片；底层定位微信 `SendContactCardHelper` 的名片 XML 构造方法，普通联系人按消息类型 `42` 发送，OpenIM 名片按消息类型 `66` 发送，不手写联系人字段
    - 消息和杂项：`insertSystemMsg()`、`queryHistoryMsg()`、`getUnreadCount()`、`getAllUnreadCount()`、`clearUnread()`、`clearAllUnread()`、`delay()`、`notify()`、`reloadPlugin()`、`eval()`、`loadJava()`、`loadDex()`、`loadSo()`、`getDuration()`
    - HTTP：`get()`、`post()`、`download()`
-   - Hook：`hookBefore()`、`hookAfter()`、`hookReplace()`、`unhook()`
+   - Hook 支持 `hookBefore()`、`hookAfter()`、`hookReplace()`、`hookIntercept()`、`hookAllMethods()`、`hookAllConstructors()`、`invokeOrigin()`、`deoptimize()`、`unhook()`。
    - DexKit：`findClassList()`、`findMemberList()`
    - 反射：`firstMethod()`、`firstConstructor()`、`firstField()`、`invokeMethod()`、`createInstance()`、`getField()`、`setField()`
 
