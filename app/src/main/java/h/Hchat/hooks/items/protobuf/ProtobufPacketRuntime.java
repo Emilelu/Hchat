@@ -24,6 +24,14 @@ public final class ProtobufPacketRuntime {
         hook = value;
     }
 
+    static void uninstall(ProtobufPacketHook value) {
+        if (hook == value) hook = null;
+    }
+
+    public static boolean isReady() {
+        return hook != null;
+    }
+
     public static boolean send(String uri, int cgiId, String json, Callback callback) {
         return send(uri, cgiId, 0, 0, json, callback);
     }
