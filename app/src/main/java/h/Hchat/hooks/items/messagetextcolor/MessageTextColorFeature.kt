@@ -96,10 +96,12 @@ private class MessageTextColorRenderer(
         }
         return runCatching {
             HookRegistry.get().intercept(method, "${MessageTextColorFeature.ID}.bind") { chain ->
-                val result = chain.proceed()
-                runCatching { applyTextColor(chain) }
-                    .onFailure { HLog.e("消息文字颜色绑定后置回调失败", it) }
-                result
+                try {
+                    chain.proceed()
+                } finally {
+                    runCatching { applyTextColor(chain) }
+                        .onFailure { HLog.e("消息文字颜色绑定后置回调失败", it) }
+                }
             }
             adapterBindInstalled = true
             true
