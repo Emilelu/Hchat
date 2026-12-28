@@ -101,6 +101,7 @@ public class DexFinder {
     public Constructor<?> sendTextMsgCtorObject;
     // 微信服务容器
     public Method serviceGetterMethod;
+    public Method kernelServiceGetterMethod;
     // ECS 礼物静默处理
     public Class<?> ecsGiftTaskClass;
     public Class<?> ecsGiftServiceClass;
@@ -236,6 +237,7 @@ public class DexFinder {
     public Constructor<?> addContactLabelCtorList;
     public Class<?> modifyContactLabelListClass;
     public Constructor<?> modifyContactLabelListCtor;
+    public Class<?> modifyContactLabelItemClass;
     public Class<?> snsUploadPackHelperClass;
     public Class<?> snsUploadManagerClass;
     public Method snsUploadManagerGetterMethod;
@@ -283,6 +285,17 @@ public class DexFinder {
                 resolveProtobufPacketApi();
                 refreshed = true;
             }
+            if (!isServiceGetterMethod(serviceGetterMethod)
+                    || !isServiceGetterMethod(kernelServiceGetterMethod)) {
+                resolveServiceManagerApi();
+                refreshed = true;
+            }
+            if (addContactLabelCtorString == null
+                    || modifyContactLabelListCtor == null
+                    || modifyContactLabelItemClass == null) {
+                resolveContactLabelNetworkApi();
+                refreshed = true;
+            }
             resolveSendXmlApi();
             if (refreshed) saveCache();
             logDetail("resolveAll 已完成，跳过重复解析");
@@ -297,6 +310,17 @@ public class DexFinder {
             if (!protobufLocatorResolved) {
                 resetProtobufLocatorState();
                 resolveProtobufPacketApi();
+                refreshed = true;
+            }
+            if (!isServiceGetterMethod(serviceGetterMethod)
+                    || !isServiceGetterMethod(kernelServiceGetterMethod)) {
+                resolveServiceManagerApi();
+                refreshed = true;
+            }
+            if (addContactLabelCtorString == null
+                    || modifyContactLabelListCtor == null
+                    || modifyContactLabelItemClass == null) {
+                resolveContactLabelNetworkApi();
                 refreshed = true;
             }
             resolveSendXmlApi();
@@ -647,21 +671,46 @@ public class DexFinder {
 
     // ============ 文本消息发送 ============
     public void resolveServiceManagerApi() {
-        if (ensureSnapshotLoaded()) return;
+        ensureSnapshotLoaded();
+        if (isServiceGetterMethod(serviceGetterMethod)
+                && isServiceGetterMethod(kernelServiceGetterMethod)) {
+            return;
+        }
         try {
-            if (isServiceGetterMethod(serviceGetterMethod)) return;
-            List<MethodData> methods = dexKit.findMethod(
-                    mkMethodUsingStrings("calling getService(...)"));
-            for (MethodData methodData : methods) {
-                try {
-                    Method method = methodData.getMethodInstance(classLoader);
-                    if (!isServiceGetterMethod(method)) continue;
-                    KavaReflector.accessible(method);
-                    serviceGetterMethod = method;
-                    break;
-                } catch (Throwable ignored) {}
+            boolean updated = false;
+            if (!isServiceGetterMethod(serviceGetterMethod)) {
+                List<MethodData> methods = dexKit.findMethod(
+                        mkMethodUsingStrings("calling getService(...)"));
+                for (MethodData methodData : methods) {
+                    try {
+                        Method method = methodData.getMethodInstance(classLoader);
+                        if (!isServiceGetterMethod(method)) continue;
+                        KavaReflector.accessible(method);
+                        serviceGetterMethod = method;
+                        updated = true;
+                        break;
+                    } catch (Throwable ignored) {}
+                }
             }
-            logDetail("服务容器方法: " + methodName(serviceGetterMethod));
+            if (!isServiceGetterMethod(kernelServiceGetterMethod)) {
+                List<MethodData> methods = dexKit.findMethod(
+                        mkMethodUsingStrings("Skeleton not initialized!"));
+                for (MethodData methodData : methods) {
+                    try {
+                        Method method = methodData.getMethodInstance(classLoader);
+                        if (!isServiceGetterMethod(method)) continue;
+                        KavaReflector.accessible(method);
+                        kernelServiceGetterMethod = method;
+                        updated = true;
+                        break;
+                    } catch (Throwable ignored) {}
+                }
+            }
+            if (updated && resolvedAll) {
+                saveCache();
+            }
+            logDetail("服务容器方法: service=" + methodName(serviceGetterMethod)
+                    + " kernel=" + methodName(kernelServiceGetterMethod));
         } catch (Throwable e) {
             h.Hchat.utils.HLog.e(TAG + " resolveServiceManagerApi 失败: " + e.getMessage(), e);
         }
@@ -3275,7 +3324,7 @@ public class DexFinder {
     }
 
     public void resolveContactLabelNetworkApi() {
-        if (ensureSnapshotLoaded()) return;
+        ensureSnapshotLoaded();
         try {
             if (addContactLabelCtorString == null) {
                 addContactLabelCtorString = findCtorByExactTypes(addContactLabelClass, String.class);
@@ -3286,17 +3335,25 @@ public class DexFinder {
             if (modifyContactLabelListCtor == null) {
                 modifyContactLabelListCtor = findCtorByExactTypes(modifyContactLabelListClass, java.util.LinkedList.class);
             }
+            if (addContactLabelCtorString != null
+                    && modifyContactLabelListCtor != null
+                    && modifyContactLabelItemClass != null) {
+                return;
+            }
+            boolean updated = false;
             if (addContactLabelCtorString == null || addContactLabelCtorList == null) {
                 List<Class<?>> candidates = new ArrayList<>();
                 collectSendTextClassCandidates(candidates, 20,
                         new String[][]{
                                 {"/cgi-bin/micromsg-bin/addcontactlabel", "MicroMsg.Label.NetSceneAddContactLabel"},
+                                {"/cgi-bin/micromsg-bin/addcontactlabel"},
                                 {"NetSceneAddContactLabel"},
                                 {"addcontactlabel"}
                         });
                 collectSendTextMethodOwnerCandidates(candidates, 20,
                         new String[][]{
                                 {"/cgi-bin/micromsg-bin/addcontactlabel", "MicroMsg.Label.NetSceneAddContactLabel"},
+                                {"/cgi-bin/micromsg-bin/addcontactlabel"},
                                 {"NetSceneAddContactLabel"}
                         });
                 for (Class<?> candidate : candidates) {
@@ -3306,6 +3363,7 @@ public class DexFinder {
                     addContactLabelClass = candidate;
                     if (stringCtor != null) addContactLabelCtorString = stringCtor;
                     if (listCtor != null) addContactLabelCtorList = listCtor;
+                    updated = true;
                     break;
                 }
             }
@@ -3314,12 +3372,14 @@ public class DexFinder {
                 collectSendTextClassCandidates(candidates, 20,
                         new String[][]{
                                 {"/cgi-bin/micromsg-bin/modifycontactlabellist", "MicroMsg.Label.NetSceneModifyContactLabelList"},
+                                {"/cgi-bin/micromsg-bin/modifycontactlabellist"},
                                 {"NetSceneModifyContactLabelList"},
                                 {"modifycontactlabellist"}
                         });
                 collectSendTextMethodOwnerCandidates(candidates, 20,
                         new String[][]{
                                 {"/cgi-bin/micromsg-bin/modifycontactlabellist", "MicroMsg.Label.NetSceneModifyContactLabelList"},
+                                {"/cgi-bin/micromsg-bin/modifycontactlabellist"},
                                 {"NetSceneModifyContactLabelList"}
                         });
                 for (Class<?> candidate : candidates) {
@@ -3327,16 +3387,98 @@ public class DexFinder {
                     if (ctor == null) continue;
                     modifyContactLabelListClass = candidate;
                     modifyContactLabelListCtor = ctor;
+                    updated = true;
                     break;
                 }
+            }
+            if (modifyContactLabelItemClass == null && modifyContactLabelListClass != null) {
+                Class<?> resolvedItem = resolveModifyContactLabelItemFromScene(modifyContactLabelListClass);
+                if (resolvedItem != null) {
+                    modifyContactLabelItemClass = resolvedItem;
+                    updated = true;
+                }
+            }
+            if (updated && resolvedAll) {
+                saveCache();
             }
             logDetail("联系人标签网络API: add="
                     + (addContactLabelClass != null ? addContactLabelClass.getName() : "null")
                     + " modify="
-                    + (modifyContactLabelListClass != null ? modifyContactLabelListClass.getName() : "null"));
+                    + (modifyContactLabelListClass != null ? modifyContactLabelListClass.getName() : "null")
+                    + " item="
+                    + (modifyContactLabelItemClass != null ? modifyContactLabelItemClass.getName() : "null"));
         } catch (Throwable e) {
             h.Hchat.utils.HLog.e(TAG + " resolveContactLabelNetworkApi 失败: " + e.getMessage(), e);
         }
+    }
+
+    public Class<?> findModifyContactLabelItemClass(Class<?> requestPbClass) {
+        if (modifyContactLabelItemClass != null) return modifyContactLabelItemClass;
+        if (requestPbClass == null || dexKit == null) return null;
+        try {
+            FindMethod fm = new FindMethod();
+            MethodMatcher mm = new MethodMatcher();
+            mm.declaredClass(requestPbClass.getName());
+            mm.name("op");
+            fm.matcher(mm);
+            for (MethodData md : dexKit.findMethod(fm)) {
+                for (MethodData invoke : md.getInvokes()) {
+                    if (!invoke.isConstructor()) continue;
+                    Class<?> candidate = KavaReflector.loadClass(invoke.getClassName(), classLoader);
+                    if (isModifyContactLabelItemClass(candidate)) {
+                        modifyContactLabelItemClass = candidate;
+                        return candidate;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private Class<?> resolveModifyContactLabelItemFromScene(Class<?> sceneClass) {
+        if (sceneClass == null || dexKit == null) return null;
+        try {
+            FindMethod fm = new FindMethod();
+            MethodMatcher mm = new MethodMatcher();
+            mm.declaredClass(sceneClass.getName());
+            mm.name("<init>");
+            fm.matcher(mm);
+            for (MethodData md : dexKit.findMethod(fm)) {
+                for (MethodData invoke : md.getInvokes()) {
+                    if (!invoke.isConstructor()) continue;
+                    Class<?> candidateReq = KavaReflector.loadClass(invoke.getClassName(), classLoader);
+                    if (!isModifyContactLabelRequestClass(candidateReq)) continue;
+                    Class<?> item = findModifyContactLabelItemClass(candidateReq);
+                    if (item != null) return item;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private boolean isModifyContactLabelRequestClass(Class<?> cl) {
+        if (cl == null || cl.isInterface()) return false;
+        if (KavaReflector.findMethod(cl, "op", int.class, Object[].class) == null) return false;
+        Field countField = KavaReflector.findFieldRecursive(cl, "d");
+        Field listField = KavaReflector.findFieldRecursive(cl, "e");
+        return countField != null && countField.getType() == int.class
+                && listField != null && List.class.isAssignableFrom(listField.getType());
+    }
+
+    private boolean isModifyContactLabelItemClass(Class<?> cl) {
+        if (cl == null || cl.isInterface()) return false;
+        if (KavaReflector.findConstructor(cl) == null) return false;
+        if (KavaReflector.findMethod(cl, "op", int.class, Object[].class) == null) return false;
+        int nonStaticCount = 0;
+        boolean hasD = false;
+        boolean hasE = false;
+        for (Field field : KavaReflector.declaredFields(cl)) {
+            if (KavaReflector.isStatic(field)) continue;
+            nonStaticCount++;
+            if ("d".equals(field.getName()) && field.getType() == String.class) hasD = true;
+            if ("e".equals(field.getName()) && field.getType() == String.class) hasE = true;
+        }
+        return nonStaticCount == 2 && hasD && hasE;
     }
 
     public void resolveSnsUploadApi() {
@@ -3611,6 +3753,7 @@ public class DexFinder {
             msgDescLocatorResolved = cachePrefs.getBoolean(LOCATOR_MSG_DESC_COMPLETE, false);
             sendTextMsgClass = loadClass("sendTextMsgClass");
             serviceGetterMethod = loadMethod("serviceGetterMethod");
+            kernelServiceGetterMethod = loadMethod("kernelServiceGetterMethod");
             getContactAddMethods = loadMethodList("getContactAddMethods");
             getContactServiceGetters = loadMethodList("getContactServiceGetters");
             sendImageMethod = loadMethod("sendImageMethod");
@@ -3746,6 +3889,7 @@ public class DexFinder {
             addContactLabelCtorList = findCtorByExactTypes(addContactLabelClass, List.class);
             modifyContactLabelListClass = loadClass("modifyContactLabelListClass");
             modifyContactLabelListCtor = findCtorByExactTypes(modifyContactLabelListClass, java.util.LinkedList.class);
+            modifyContactLabelItemClass = loadClass("modifyContactLabelItemClass");
             snsUploadPackHelperClass = loadClass("snsUploadPackHelperClass");
             snsUploadManagerClass = loadClass("snsUploadManagerClass");
             snsUploadManagerGetterMethod = loadMethod("snsUploadManagerGetterMethod");
@@ -4854,6 +4998,7 @@ public class DexFinder {
             putMethodList(editor, "msgDescTextMethods", msgDescTextMethods);
             putClass(editor, "sendTextMsgClass", sendTextMsgClass);
             putMethod(editor, "serviceGetterMethod", serviceGetterMethod);
+            putMethod(editor, "kernelServiceGetterMethod", kernelServiceGetterMethod);
             putMethodList(editor, "getContactAddMethods", getContactAddMethods);
             putMethodList(editor, "getContactServiceGetters", getContactServiceGetters);
             putMethod(editor, "sendImageMethod", sendImageMethod);
@@ -4953,6 +5098,7 @@ public class DexFinder {
             putClass(editor, "uploadDeviceStepClass", uploadDeviceStepClass);
             putClass(editor, "addContactLabelClass", addContactLabelClass);
             putClass(editor, "modifyContactLabelListClass", modifyContactLabelListClass);
+            putClass(editor, "modifyContactLabelItemClass", modifyContactLabelItemClass);
             putClass(editor, "snsUploadPackHelperClass", snsUploadPackHelperClass);
             putClass(editor, "snsUploadManagerClass", snsUploadManagerClass);
             putMethod(editor, "snsUploadManagerGetterMethod", snsUploadManagerGetterMethod);

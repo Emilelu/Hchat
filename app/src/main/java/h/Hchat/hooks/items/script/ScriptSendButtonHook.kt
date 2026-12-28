@@ -667,18 +667,20 @@ object ScriptSendButtonHook {
     }
 
     internal fun findInputView(chatFooter: Any): Any? {
+        invokeNoArg(chatFooter, "getToSendEt")?.let { return it }
         val clazz = chatFooter.javaClass
         val cached = synchronized(inputFieldCache) {
             if (inputFieldCache.containsKey(clazz)) inputFieldCache[clazz] else null
         }
         if (cached != null) return KavaReflector.readField(cached, chatFooter)
+        val footerView = chatFooter as? View
         var best: Field? = null
         var bestScore = 0
         for (field in allFields(clazz)) {
             if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
             KavaReflector.accessible(field)
             val value = KavaReflector.readField(field, chatFooter) ?: continue
-            val score = inputScore(value.javaClass)
+            val score = inputScore(field, value, footerView)
             if (score > bestScore) {
                 best = field
                 bestScore = score
@@ -691,14 +693,30 @@ object ScriptSendButtonHook {
         return resolved?.let { KavaReflector.readField(it, chatFooter) }
     }
 
-    private fun inputScore(clazz: Class<*>): Int {
+    private fun inputScore(field: Field, value: Any, footerView: View?): Int {
+        val clazz = value.javaClass
         var score = 0
         if (findNoArgMethod(clazz, "getText") != null) score += 3
+        if (score == 0) return 0
         if (findNoArgMethod(clazz, "clearComposingText") != null) score += 2
         if (findNoArgMethod(clazz, "getSimilarPasteSeqStr") != null) score += 2
         if (findNoArgMethod(clazz, "getPasterContent") != null) score += 1
         if (View::class.java.isAssignableFrom(clazz)) score += 1
+        if (field.type.isInterface) score += 2
+        if (isDescendantOf(value as? View, footerView)) score += 6
         return score
+    }
+
+    private fun isDescendantOf(candidate: View?, ancestor: View?): Boolean {
+        if (candidate == null || ancestor == null) return false
+        var parent = candidate.parent
+        var depth = 0
+        while (parent != null && depth < 16) {
+            if (parent === ancestor) return true
+            parent = (parent as? View)?.parent
+            depth++
+        }
+        return false
     }
 
     private fun invokeNoArg(receiver: Any, name: String): Any? {
