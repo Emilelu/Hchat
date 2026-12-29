@@ -330,7 +330,7 @@ public final class WeChatMessageApi {
             WeChatApis.database().messageTableForTalker(message.talker);
         }
         Object nativeMessage = WeChatApis.database() != null
-                ? WeChatApis.database().nativeMessageById(localMsgId)
+                ? WeChatApis.database().nativeMessageById(message.talker, localMsgId)
                 : null;
         if (nativeMessage == null) {
             nativeMessage = findNativeMessage(message);
@@ -393,13 +393,13 @@ public final class WeChatMessageApi {
 
     private Object findNativeMessage(WeChatMessage message) {
         if (message == null || WeChatApis.database() == null) return null;
-        Object nativeMessage = WeChatApis.database().nativeMessageById(message.msgId);
+        Object nativeMessage = WeChatApis.database().nativeMessageById(message.talker, message.msgId);
         if (nativeMessage != null) return nativeMessage;
 
         if (message.msgSvrId > 0L && messageStoreApi != null) {
             WeChatMessage bySvrId = messageStoreApi.getMessageBySvrId(message.talker, message.msgSvrId);
             if (bySvrId != null && bySvrId.msgId > 0L && bySvrId.msgId != message.msgId) {
-                nativeMessage = WeChatApis.database().nativeMessageById(bySvrId.msgId);
+                nativeMessage = WeChatApis.database().nativeMessageById(bySvrId.talker, bySvrId.msgId);
                 if (nativeMessage != null) return nativeMessage;
             }
         }
@@ -806,30 +806,44 @@ public final class WeChatMessageApi {
         if (sourceArgs != null) {
             Constructor<?> objectCtor = dexFinder.sendTextMsgCtorObject;
             if (objectCtor != null) {
-                return KavaReflector.newInstance(objectCtor, talker, content, messageType, sendFlag, sourceArgs);
+                return invokeSendTextCtor(objectCtor, talker, content, messageType, sendFlag, sourceArgs);
             }
         }
 
         Constructor<?> longCtor = dexFinder.sendTextMsgCtorLong;
         if (longCtor != null) {
-            return KavaReflector.newInstance(longCtor, talker, content, messageType, sendFlag, 0L);
+            return invokeSendTextCtor(longCtor, talker, content, messageType, sendFlag, 0L);
         }
 
         Constructor<?> objectCtor = dexFinder.sendTextMsgCtorObject;
         if (objectCtor != null) {
-            return KavaReflector.newInstance(objectCtor, talker, content, messageType, sendFlag, sourceArgs);
+            return invokeSendTextCtor(objectCtor, talker, content, messageType, sendFlag, sourceArgs);
         }
 
+        Object fifthArg = sourceArgs != null ? sourceArgs : 0L;
+        Object fallback = RedPacketReflector.newInstanceByArgs(
+                dexFinder.sendTextMsgClass,
+                new Object[]{talker, content, messageType, sendFlag, fifthArg}
+        );
+        if (fallback != null) return fallback;
         return RedPacketReflector.newInstanceByArgs(
                 dexFinder.sendTextMsgClass,
-                new Object[]{
-                        talker,
-                        content,
-                        messageType,
-                        sendFlag,
-                        sourceArgs != null ? sourceArgs : 0L
-                }
+                new Object[]{talker, content, messageType, sendFlag, fifthArg, null}
         );
+    }
+
+    private Object invokeSendTextCtor(Constructor<?> ctor,
+                                      String talker,
+                                      String content,
+                                      int messageType,
+                                      int sendFlag,
+                                      Object fifthArg) {
+        if (ctor == null) return null;
+        int paramCount = ctor.getParameterTypes().length;
+        if (paramCount == 6) {
+            return KavaReflector.newInstance(ctor, talker, content, messageType, sendFlag, fifthArg, null);
+        }
+        return KavaReflector.newInstance(ctor, talker, content, messageType, sendFlag, fifthArg);
     }
 
     private Object getPatExtensionInstance() {

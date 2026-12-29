@@ -845,14 +845,27 @@ class WeChatSnsApi(
                     log("朋友圈视频发布失败: 缩略图生成失败")
                     return false
                 }
-                val ok = KavaReflector.invoke(
-                    addVideo,
-                    helper,
-                    validVideo,
-                    thumbPath,
-                    content.orEmpty(),
-                    fileMd5(validVideo)
-                ) as? Boolean
+                val md5 = fileMd5(validVideo)
+                val ok = if (addVideo.parameterTypes.size == 5) {
+                    KavaReflector.invoke(
+                        addVideo,
+                        helper,
+                        validVideo,
+                        thumbPath,
+                        content.orEmpty(),
+                        md5,
+                        ""
+                    ) as? Boolean
+                } else {
+                    KavaReflector.invoke(
+                        addVideo,
+                        helper,
+                        validVideo,
+                        thumbPath,
+                        content.orEmpty(),
+                        md5
+                    ) as? Boolean
+                }
                 if (ok != true) {
                     log("朋友圈视频添加失败: $validVideo")
                     return false
