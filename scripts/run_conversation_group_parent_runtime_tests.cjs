@@ -38,11 +38,12 @@ fs.writeFileSync(extracted, `package h.Hchat.hooks.items.conversationgroup
 import android.content.SharedPreferences
 import h.Hchat.utils.HLog
 import org.json.JSONObject
-import java.util.concurrent.ConcurrentHashMap
+import java.util.LinkedHashMap
 internal object ParentRuntimeUnderTest {
     private const val TAG = "ConversationGroupTest"
     private const val KEY_ORIGINAL_PARENT_REFS = "original_parent_refs"
-    private val parentRestoreFailures = ConcurrentHashMap.newKeySet<String>()
+    ${sourceBetween('    private const val PARENT_FAILURE_HISTORY_MAX', '    private val initialized')}
+    ${sourceBetween('    private val parentRestoreFailures', '    private val main =')}
     private fun updateParentRefs(database: h.Hchat.hooks.api.runtime.WeChatDatabaseApi,
         talkers: List<String>, parent: String): Boolean = database.updateParents(talkers, parent)
 ` + sourceBetween('    private fun applyParentPlan(', '    private fun syncDatabase(') +

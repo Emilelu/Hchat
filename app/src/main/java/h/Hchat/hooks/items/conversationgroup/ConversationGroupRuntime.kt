@@ -59,7 +59,7 @@ object ConversationGroupRuntime {
     private const val CACHE_NATIVE_SET_PINNED = "conversation_set_placed_top"
     private const val CACHE_NATIVE_UNSET_PINNED = "conversation_unset_placed_top"
     private const val CACHE_NATIVE_HIDE_CONVERSATION = "hide_conversation"
-    private const val CACHE_CLICK = "main_conversation_click"
+    private const val CACHE_CLICK = "main_conversation_click_v2"
     private const val CACHE_NATIVE_GROUP_QUERY = "fold_group_conversation_query"
     private const val CACHE_NATIVE_GROUP_CLICK = "fold_group_conversation_click"
     private const val CACHE_NATIVE_GROUP_REFRESH = "fold_group_adapter_refresh"
@@ -81,7 +81,6 @@ object ConversationGroupRuntime {
     private const val NATIVE_GROUP_STATUS_ANCHOR = "enterSession %s %s"
     private const val NATIVE_HIDDEN_PARENT = "hidden_conv_parent"
     private const val CLICK_ANCHOR = "null user at position = "
-    private const val CLICK_TAG = "MicroMsg.ConversationClickListener"
     private const val NATIVE_GROUP_ACTIVITY =
         "com.tencent.mm.ui.conversation.ConvBoxServiceConversationUI"
     private const val NATIVE_GROUP_FRAGMENT =
@@ -164,7 +163,13 @@ object ConversationGroupRuntime {
         val nativeSetPinned = locateNativeSetPinnedMethod(context) ?: return false
         val nativeUnsetPinned = locateNativeUnsetPinnedMethod(context) ?: return false
         val nativeHideConversation = locateNativeHideConversationMethod(context) ?: return false
-        val click = locateClickMethod(context) ?: return false
+        val click = locateClickMethod(context) ?: run {
+            HLog.e(
+                "$TAG 微信 ${WeChatApis.version()?.versionName()} 定位首页分组点击失败，" +
+                    "未匹配 onItemClick 或 ConversationClickHelper(Activity,View,Conversation,int,Callback)"
+            )
+            return false
+        }
         val nativeGroupQuery = locateNativeGroupQueryMethod(context) ?: return false
         val nativeGroupClick = locateNativeGroupClickMethod(context) ?: return false
         val nativeGroupRefresh = locateNativeGroupRefreshMethod(context) ?: return false
@@ -235,7 +240,7 @@ object ConversationGroupRuntime {
                 }
             }
         )
-        val clickInstalled = hook(click, groupClickHook())
+        val clickInstalled = hook(click, groupClickHook(click))
         val nativeGroupQueryInstalled = hook(nativeGroupQuery, object : MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 val parent = nativeGroupQueryParent.get()?.takeIf(::isVirtualTalker) ?: return
@@ -496,17 +501,27 @@ object ConversationGroupRuntime {
         syncAsync(context.hostContext())
     }
 
-    private fun groupClickHook(): MethodHook {
+    private fun groupClickHook(method: Method): MethodHook {
+        val usesDispatcher = Modifier.isStatic(method.modifiers)
         return object : MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
-                val adapter = param.args?.getOrNull(0) as? AdapterView<*> ?: return
-                val view = param.args?.getOrNull(1) as? View ?: return
-                val position = param.args?.getOrNull(2) as? Int ?: return
-                val item = runCatching { adapter.getItemAtPosition(position) }.getOrNull() ?: return
-                val talker = virtualTalkerFromItem(item) ?: return
-                val activity = findActivity(view.context) ?: return
-                param.result = null
+                val item: Any
+                val activity: Activity
+                if (usesDispatcher) {
+                    // Both list types pass the conversation after WeChat reconciles the row and view tag.
+                    activity = param.args[0] as? Activity ?: return
+                    item = param.args[2] ?: return
+                } else {
+                    val adapter = param.args[0] as? AdapterView<*> ?: return
+                    val view = param.args[1] as? View ?: return
+                    val position = param.args[2] as? Int ?: return
+                    item = runCatching { adapter.getItemAtPosition(position) }.getOrNull() ?: return
+                    activity = findActivity(view.context) ?: return
+                }
+                val talker = conversationTalkerFromItem(item)?.takeIf(::isVirtualTalker) ?: return
+                param.result = if (usesDispatcher) true else null
                 main.post {
+                    if (activity.isFinishing || activity.isDestroyed) return@post
                     val groupId = ConversationGroupStore.load(activity)
                         .firstOrNull { virtualTalker(it.id) == talker }
                         ?.id ?: return@post
@@ -2302,16 +2317,16 @@ object ConversationGroupRuntime {
     }
 
     private fun locateClickMethod(context: FeatureContext): Method? {
-        return loadCached(context, CACHE_CLICK, ::isClickMethod) ?: locateAndCache(
+        return loadCached(context, CACHE_CLICK, ::isMainClickMethod) ?: locateAndCache(
             context,
             CACHE_CLICK,
             FindMethod().apply {
                 matcher(MethodMatcher().apply {
-                    declaredClass("com.tencent.mm.ui.conversation.", StringMatchType.Contains, false)
-                    usingStrings(listOf(CLICK_TAG, CLICK_ANCHOR))
+                    declaredClass("com.tencent.mm.ui.conversation.", StringMatchType.StartsWith, false)
+                    usingEqStrings(CLICK_ANCHOR, NATIVE_GROUP_ACTIVITY, CONTACT_USER_EXTRA)
                 })
             },
-            ::isClickMethod
+            ::isMainClickMethod
         )
     }
 
@@ -2655,6 +2670,18 @@ object ConversationGroupRuntime {
             types[0] == String::class.java && types[1] == Integer.TYPE
     }
 
+    private fun isMainClickMethod(method: Method): Boolean {
+        if (!Modifier.isStatic(method.modifiers)) {
+            return method.name == "onItemClick" && isClickMethod(method)
+        }
+        val types = method.parameterTypes
+        return !Modifier.isAbstract(method.modifiers) && method.returnType == java.lang.Boolean.TYPE &&
+            types.size == 5 && types[0] == Activity::class.java && types[1] == View::class.java &&
+            types[2].name.startsWith("com.tencent.mm.storage.") && types[3] == Integer.TYPE &&
+            types[4].name.startsWith("com.tencent.mm.ui.conversation.") &&
+            KavaReflector.findFieldRecursive(types[2], "field_username")?.type == String::class.java
+    }
+
     private fun isClickMethod(method: Method): Boolean {
         return itemClickSignature(method) && method.returnType == Void.TYPE
     }
@@ -2677,22 +2704,6 @@ object ConversationGroupRuntime {
             HLog.e("$TAG Hook 安装失败: ${method.toGenericString()} ${it.message}", it)
             false
         }
-    }
-
-    private fun virtualTalkerFromItem(item: Any): String? {
-        val direct = conversationTalkerFromItem(item)?.takeIf(::isVirtualTalker)
-        if (direct != null) return direct
-        var current: Class<*>? = item.javaClass
-        while (current != null && current != Any::class.java) {
-            KavaReflector.declaredFields(current).forEach { field ->
-                if (field.type == String::class.java) {
-                    val value = KavaReflector.readField(field, item) as? String
-                    if (isVirtualTalker(value)) return value
-                }
-            }
-            current = current.superclass
-        }
-        return null
     }
 
     private fun conversationTalkerFromItem(item: Any): String? {
