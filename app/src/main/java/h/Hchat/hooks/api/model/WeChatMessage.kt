@@ -168,7 +168,7 @@ class WeChatMessage(
 
     fun isShareCard(): Boolean = type == 42 || type == 66
 
-    fun isVoip(): Boolean = type == 50 || type == 1000052 || type == 1000053
+    fun isVoip(): Boolean = WeChatMessageTypes.isVoip(type)
 
     fun isVoipVoice(): Boolean = type == 50 || type == 1000052
 

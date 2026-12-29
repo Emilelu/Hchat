@@ -182,9 +182,9 @@ internal object MessageTypeLabels {
                 if (type == WeChatMessageTypes.APP) "链接/卡片" else "卡片（类型 $type）"
             } else appLabel(sub) ?: "卡片（子类型 $sub，类型 $type）"
         }
+        if (WeChatMessageTypes.isChatText(base)) return "文字"
+        if (WeChatMessageTypes.isChatImage(base)) return "图片"
         return when (base) {
-            1, 11, 21, 31, 36 -> "文字"
-            3, 13, 23, 33, 39 -> "图片"
             34 -> "语音"
             37 -> "好友申请"
             40 -> "好友推荐"

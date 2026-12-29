@@ -4800,7 +4800,7 @@ internal fun FeatureSettingsPage(
         MomentsFakeCommentSettingsProvider.ID,
         MomentsFakeForwardSettingsProvider.ID -> MomentsFakeInteractionMiuixPage(context, provider, onBack)
         RemoveMomentsAdsFeature.ID -> RemoveMomentsAdsMiuixPage(context, provider, onBack)
-        RemoveSubscribeAdsFeature.ID -> HchatExtraToggleMiuixPage(context, provider, RemoveSubscribeAdsFeature.KEY_ENABLE, RemoveSubscribeAdsFeature.DEFAULT_ENABLE, "仅支持微信 8.0.80，屏蔽公众号信息流广告，默认关闭", onBack, useFeaturePrefs = true)
+        RemoveSubscribeAdsFeature.ID -> HchatExtraToggleMiuixPage(context, provider, RemoveSubscribeAdsFeature.KEY_ENABLE, RemoveSubscribeAdsFeature.DEFAULT_ENABLE, "支持微信 8.0.80/8.0.81，屏蔽公众号信息流广告，默认关闭", onBack, useFeaturePrefs = true)
         RemoveArticleAdsFeature.ID -> HchatExtraToggleMiuixPage(context, provider, RemoveArticleAdsFeature.KEY_ENABLE, RemoveArticleAdsFeature.DEFAULT_ENABLE, "屏蔽公众号文章页已识别的广告，默认关闭", onBack, useFeaturePrefs = true)
         EditMessageFeature.ID -> EditMessageMiuixPage(context, provider, onBack)
         VoiceForwardFeature.ID -> VoiceForwardMiuixPage(context, provider, onBack)

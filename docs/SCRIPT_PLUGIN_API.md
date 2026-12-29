@@ -539,7 +539,7 @@ Hchat 传给 `onHandleMsg(...)` 的消息对象兼容 `me.hd.wauxv.data.bean.Msg
 | `isShareCard()` | 是否名片消息。 |
 | `isPat()` | 是否拍一拍消息。 |
 | `isRecalled()` | 是否撤回消息。 |
-| `isVoip()` | 是否通话消息。 |
+| `isVoip()` | 是否通话记录，识别外层类型 `50/53/1000052/1000053`。AppMsg 子类型 `53` 按接龙处理。 |
 | `isVoipVoice()` | 是否语音通话。 |
 | `isVoipVideo()` | 是否视频通话。 |
 | `isAtMe()` | 是否单独 @ 我；@ 全体和群公告全体不会同时返回 true。 |

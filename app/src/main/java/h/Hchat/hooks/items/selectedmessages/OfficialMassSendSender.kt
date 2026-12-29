@@ -677,15 +677,16 @@ class OfficialMassSendSender(
                 .singleOrNull { it.parameterTypes.isEmpty() } ?: return@mapNotNull null
             val bufferConstructor = KavaReflector.declaredConstructors(bufferFields[0].type)
                 .singleOrNull { it.parameterTypes.isEmpty() } ?: return@mapNotNull null
+            // 微信先写 getSize()、getType()，再把分片偏移和保留值置零。
             MassSendEmojiRuntime(
                 payloadConstructor = payloadConstructor,
                 toByteArrayMethod = toByteArray,
                 md5Field = stringFields[0],
-                startField = intFields[0],
-                sizeField = intFields[1],
+                startField = intFields[2],
+                sizeField = intFields[0],
                 bufferField = bufferFields[0],
                 bufferConstructor = bufferConstructor,
-                typeField = intFields[2],
+                typeField = intFields[1],
                 contentField = stringFields[1],
                 reservedField = intFields[3]
             )
@@ -893,8 +894,8 @@ class OfficialMassSendSender(
     companion object {
         private const val PREFS_NAME = "Hchat_selected_message_method_cache"
         private const val CACHE_ANCHOR = "official_mass_send_anchor_v1"
-        private const val CACHE_EMOJI_CALLBACK = "official_mass_send_emoji_callback_v1"
-        private const val CACHE_EMOJI_SPEC = "official_mass_send_emoji_spec_v1"
+        private const val CACHE_EMOJI_CALLBACK = "official_mass_send_emoji_callback_v2"
+        private const val CACHE_EMOJI_SPEC = "official_mass_send_emoji_spec_v2"
         private const val CACHE_NATIVE_DISPATCHER_GETTER = "official_mass_send_dispatcher_getter_v1"
         private const val CACHE_NATIVE_SUBMIT = "official_mass_send_submit_v1"
         private const val DEFAULT_CONTACT_LIMIT = 500
