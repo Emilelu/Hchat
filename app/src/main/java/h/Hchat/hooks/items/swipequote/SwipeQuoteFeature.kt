@@ -32,6 +32,7 @@ import h.Hchat.hooks.core.BaseFeature
 import h.Hchat.hooks.core.DexInstallScheduler
 import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.core.HookRegistry
+import h.Hchat.hooks.items.script.ScriptSendButtonHook
 import h.Hchat.preferences.HchatStorage
 import h.Hchat.utils.KavaReflector
 import java.lang.reflect.Field
@@ -670,26 +671,24 @@ private class SwipeQuoteAdapter(
     private fun showNativeQuote(row: View, target: QuoteTarget): Boolean {
         val talker = WeChatApis.chatPage()?.currentTalker().orEmpty()
         if (talker.isEmpty() || talker != target.talker) return false
-        val footer = findChatFooterForQuote(row) ?: return false
-        if (invokeQuoteInfoMethod(footer, target.nativeMessage)) {
+        val footer = findChatFooterForQuote(row) as? View ?: return false
+        val message = target.nativeMessage
+        context.eventBus().post(Events.BeforeSwipeQuote(talker, target.msgId, message))
+        val legacy = if (invokeQuoteInfoMethod(footer, message)) {
             invokeQuoteIdMethod(footer, target.msgId)
-            refreshQuoteUi(footer)
-            refreshLegacyFooterComponent(footer, target.msgId)
-            focusChatInput(footer)
-            return true
+            true
+        } else if (invokeNewQuoteMethod(footer, talker, target.msgId, message)) {
+            false
+        } else {
+            if (!invokeQuoteIdMethod(footer, target.msgId)) return false
+            true
         }
-        if (invokeNewQuoteMethod(footer, talker, target.msgId, target.nativeMessage)) {
-            refreshQuoteUi(footer)
-            focusChatInput(footer)
-            return true
-        }
-        if (invokeQuoteIdMethod(footer, target.msgId)) {
-            refreshQuoteUi(footer)
-            refreshLegacyFooterComponent(footer, target.msgId)
-            focusChatInput(footer)
-            return true
-        }
-        return false
+        if (!hasQuote(footer, target.msgId)) return false
+        refreshQuoteUi(footer)
+        if (legacy) refreshLegacyFooterComponent(footer, target.msgId)
+        switchTextInputMode(footer)
+        requestKeyboardLater(footer, target.msgId, 80L, 0)
+        return true
     }
 
     private fun repeatNativeMessage(target: QuoteTarget): Boolean {
@@ -1292,26 +1291,26 @@ private class SwipeQuoteAdapter(
         }
     }
 
-    private fun focusChatInput(footer: Any) {
-        switchTextInputMode(footer)
-        val footerView = footer as? View ?: return
-        requestKeyboardLater(footerView, 80L, 0)
+    private fun hasQuote(footer: View, msgId: Long): Boolean {
+        val getter = KavaReflector.findMethod(footer.javaClass, "getLastQuoteMsgId") ?: return true
+        return (KavaReflector.invoke(getter, footer) as? Number)?.toLong() == msgId
     }
 
-    private fun requestKeyboardLater(footer: View, delay: Long, retry: Int) {
+    private fun requestKeyboardLater(footer: View, msgId: Long, delay: Long, retry: Int) {
         footer.postDelayed({
-            val input = findNativeQuoteInput(footer) ?: return@postDelayed
-            input.isFocusable = true
-            input.isFocusableInTouchMode = true
-            input.requestFocusFromTouch()
-            input.requestFocus()
-            if (input is EditText) {
-                input.setSelection(input.text?.length ?: 0)
+            if (!footer.isAttachedToWindow || !footer.isShown || !hasQuote(footer, msgId)) return@postDelayed
+            val input = findNativeQuoteInput(footer)
+            if (input != null && input.hasWindowFocus()) {
+                input.isFocusable = true
+                input.isFocusableInTouchMode = true
+                input.requestFocusFromTouch()
+                if (input.requestFocus()) {
+                    if (input is EditText) input.setSelection(input.text?.length ?: 0)
+                    val imm = input.context.getSystemService(InputMethodManager::class.java)
+                    if (imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT) == true) return@postDelayed
+                }
             }
-            input.performClick()
-            val imm = input.context.getSystemService(InputMethodManager::class.java)
-            imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
-            if (retry < 2 && !input.hasFocus()) requestKeyboardLater(footer, 120L, retry + 1)
+            if (retry < 2) requestKeyboardLater(footer, msgId, 120L, retry + 1)
         }, delay)
     }
 
@@ -1325,11 +1324,22 @@ private class SwipeQuoteAdapter(
         KavaReflector.invokeSuccessfully(method, footer, 0)
     }
 
-    private fun findNativeQuoteInput(footer: Any): View? {
-        KavaReflector.readField(footer, "m")?.let { holder ->
-            KavaReflector.invokeMethod(holder, "j")?.let { view ->
-                (view as? View)?.let { return it }
-            }
+    private fun findNativeQuoteInput(footer: View): View? {
+        val holder = ScriptSendButtonHook.findInputView(footer) ?: return null
+        // MMFlexEditText 本身也是 View，输入连接由当前启用的内部编辑器持有。
+        val realEditor = KavaReflector.findMethod(holder.javaClass, "getRealEditText")
+        val editor = KavaReflector.invoke(realEditor, holder) ?: holder
+        fun usable(view: View): Boolean = view.isAttachedToWindow && view.isShown &&
+            view.rootView === footer.rootView && view.onCheckIsTextEditor()
+        if (editor is View && usable(editor)) return editor
+        val contract = KavaReflector.findMethod(footer.javaClass, "getToSendEt")?.returnType
+            ?: realEditor?.returnType
+            ?: return null
+        if (!contract.isInstance(editor)) return null
+        for (method in KavaReflector.declaredMethods(contract)) {
+            if (method.returnType != View::class.java || method.parameterCount != 0 || KavaReflector.isStatic(method)) continue
+            val view = KavaReflector.invoke(method, editor) as? View ?: continue
+            if (usable(view)) return view
         }
         return null
     }
