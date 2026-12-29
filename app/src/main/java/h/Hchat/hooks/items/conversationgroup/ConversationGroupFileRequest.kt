@@ -170,7 +170,8 @@ internal class ConversationGroupFileRequest<T> private constructor(
 
 /** 只持有自己注册的结果 Hook；失败可重试，功能销毁后允许重新安装。 */
 internal class ConversationGroupFileResultHooks(
-    private val onResult: (Activity, Int, Int, Intent?) -> Unit
+    private val onResult: (Activity, Int, Int, Intent?) -> Unit,
+    private val onHostFailure: ((Activity, Int) -> Unit)? = null
 ) {
     private val hooks = linkedMapOf<Class<*>, Set<HookHandle>>()
     private val retiredHooks = linkedSetOf<HookHandle>()
@@ -191,7 +192,12 @@ internal class ConversationGroupFileResultHooks(
                             val result = param.args.getOrNull(1) as? Int ?: Activity.RESULT_CANCELED
                             synchronized(this@ConversationGroupFileResultHooks) {
                                 if (generation == installingGeneration) {
-                                    onResult(owner, code, result, param.args.getOrNull(2) as? Intent)
+                                    if (param.hasThrowable() && onHostFailure != null) {
+                                        runCatching { onHostFailure(owner, code) }
+                                            .onFailure { HLog.e("[Hchat:ConversationGroup] 取消失败的文件结果请求异常", it) }
+                                    } else {
+                                        onResult(owner, code, result, param.args.getOrNull(2) as? Intent)
+                                    }
                                 }
                             }
                         }
