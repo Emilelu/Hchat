@@ -98,6 +98,7 @@ import h.Hchat.hooks.items.typingreport.TypingReportBlockFeature
 import h.Hchat.hooks.items.voiceforward.VoiceForwardFeature
 import h.Hchat.hooks.items.hchatextra.HchatExtraFeature
 import h.Hchat.hooks.items.voicepreview.VoicePreviewFeature
+import h.Hchat.hooks.items.voicepanel.VoicePanelFeature
 import h.Hchat.hooks.items.zombiecheck.ZombieCheckFeature
 
 /**
@@ -194,6 +195,7 @@ object FeatureRegistry {
             .register(EmojiSaveFeature())
             .register(EmojiCollectionLimitFeature())
             .register(VoicePreviewFeature())
+            .register(VoicePanelFeature())
             .register(VoiceForwardFeature())
             .register(SelectedMessagesFeature())
             .register(MessageForwardFeature())
