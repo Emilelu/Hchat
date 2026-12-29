@@ -309,7 +309,7 @@ WeChatApis.message().events().subscribeMessage(event -> {
 
 `WeChatApis.message().changes()`
 
-监听 `message` 表新增、更新、删除。来源是 `runtime().databaseChanges()`，不额外猜微信混淆类。需要监听消息分表的功能应在自己的业务范围内订阅底层变更，不能扩大该共享 API 的事件语义。
+监听 `message`、`message_*` 和 `*_message` 的新增、更新和删除。成功写入后，按写入表和本地 `msgId` 回读一次完整记录，未命中时使用本次 `ContentValues`，删除事件只携带数据库变更。无订阅者时跳过回读。普通 `getMessageById(msgId)` 调用仍支持跨表查找。
 
 ```java
 WeChatApis.message().changes().subscribe(change -> {
@@ -322,6 +322,8 @@ WeChatApis.message().changes().subscribe(change -> {
 `WeChatApis.message().observe()`
 
 业务级消息观察 API，统一封装 AddMsg 实时事件和 `message` 表变化。数据库链路只把入站 `insert/replace` 作为新消息候选，不派发已读、下载、状态变化等入站 `update`；候选还必须晚于本次数据库观察启动边界、具有五分钟内的有效创建时间，并按服务端消息 ID、本地消息 ID 或稳定回退键去重，避免高版本用 `replace/upsert` 更新旧记录时被业务功能重复消费。自己手动发送消息仍允许通过出站更新补偿。可识别文本、图片、语音、视频、表情、位置、AppMsg、红包、转账、引用、文件、拍一拍、撤回等常用消息类型。
+
+AddMsg 按运行时类缓存字段定位结果，包括旧版布局缺失的候选字段，每次从当前对象读取值。纯文本跳过 XML 标签匹配。数据库入站去重和出站补偿各自按写入顺序清理过期键，每次最多移除 16 项，并单独判断当前键是否过期。
 
 监听路径：
 
@@ -481,9 +483,10 @@ WeChatApis.contact().verifyUser().verifyUser(wxid, ticket, scene, privacy);
 
 `WeChatApis.contact().chatrooms()`
 
-群聊读取：
+群聊批量读取复用轻量联系人名单，每批最多 200 个群查询成员、群主和群显示名。返回顺序和群名称沿用联系人名单，资料尚未同步的群返回空成员列表。
 
 ```java
+WeChatApis.contact().chatrooms().getChatrooms();
 WeChatApis.contact().chatrooms().getChatroom(chatroomId);
 WeChatApis.contact().chatrooms().getMemberIds(chatroomId);
 WeChatApis.contact().chatrooms().getMemberDisplayName(chatroomId, memberWxId);
@@ -566,6 +569,8 @@ WeChatApis.runtime().databaseChanges().subscribe(change -> {
 写入路径直接读取 API 102 调用链参数，保留写入前的兼容处理。在最外层写入成功且存在监听者时才派发变更。嵌套或失败写入不重复派发，下游异常不重试，退出时恢复线程内深度。
 
 `WeChatApis.runtime().conversationChanges()`
+
+只需要变更目标时可订阅 `databaseChanges()`，筛选 `rconversation` 后调用 `WeChatConversationChangeApi.affectedUsernames(change)` 从写入参数提取会话，省去完整会话回查。
 
 监听 `rconversation` 表变化，适合做会话未读、最后消息、置顶/免打扰状态感知。`ConversationChange.affectedUsernames()` 同时处理 `ContentValues.username` 和 `UPDATE/DELETE` 的 `whereArgs`；微信已读操作常把 username 放在 `WHERE username=?` 参数中，不能只读取更新值。
 

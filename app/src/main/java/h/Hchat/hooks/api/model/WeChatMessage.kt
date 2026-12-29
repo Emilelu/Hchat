@@ -67,8 +67,8 @@ class WeChatMessage(
     fun getContent(): String = content
 
     fun getMsgSource(): String {
+        if (msgSource.isNotBlank()) return unescapeXml(msgSource)
         val raw = firstNotBlank(
-            msgSource,
             xmlSection(content, "msgsource"),
             xmlSection(bodyContent(), "msgsource"),
             xmlSection(reserved, "msgsource")
@@ -196,8 +196,8 @@ class WeChatMessage(
 
     fun isTransfer(): Boolean {
         val raw = bodyContent()
-        val appType = appMsgType()
-        return (isApp() && (appType == 2000 || appType == 2011)) ||
+        val appType = if (isApp()) appMsgType() else 0
+        return appType == 2000 || appType == 2011 ||
             (raw.contains("<wcpayinfo>", ignoreCase = true) &&
                 (raw.contains("<transferid>", ignoreCase = true) ||
                 raw.contains("<transcationid>", ignoreCase = true) ||
@@ -639,7 +639,7 @@ class WeChatMessage(
 
         @JvmStatic
         fun xmlTag(xml: String?, tag: String): String {
-            if (xml.isNullOrBlank() || tag.isBlank()) return ""
+            if (xml == null || '<' !in xml || tag.isBlank()) return ""
             val cdata = Regex("<$tag><!\\[CDATA\\[(.*?)]]></$tag>", RegexOption.IGNORE_CASE)
                 .find(xml)
             if (cdata != null) return cdata.groupValues[1]
@@ -650,7 +650,7 @@ class WeChatMessage(
 
         @JvmStatic
         fun xmlSection(xml: String?, tag: String): String {
-            if (xml.isNullOrBlank() || tag.isBlank()) return ""
+            if (xml == null || '<' !in xml || tag.isBlank()) return ""
             val section = Regex("<$tag\\b[^>]*>(.*?)</$tag>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
                 .find(xml)
             return section?.groupValues?.getOrNull(1)?.trim().orEmpty()
@@ -666,7 +666,7 @@ class WeChatMessage(
         @JvmStatic
         fun msgSourceValue(source: String?, key: String): String {
             val raw = unescapeXml(source.orEmpty())
-            if (raw.isBlank() || key.isBlank()) return ""
+            if ('=' !in raw || key.isBlank()) return ""
             val escaped = Regex.escape(key)
             val patterns = arrayOf(
                 Regex("$escaped\\s*=\\s*(['\"])(.*?)\\1", RegexOption.IGNORE_CASE),
