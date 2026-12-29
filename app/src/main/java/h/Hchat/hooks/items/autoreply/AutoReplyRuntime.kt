@@ -3,7 +3,6 @@ package h.Hchat.hooks.items.autoreply
 import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaFormat
-import android.media.MediaMetadataRetriever
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
@@ -12,6 +11,8 @@ import android.speech.tts.UtteranceProgressListener
 import android.widget.Toast
 import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.api.message.WeChatMessageObserveApi
+import h.Hchat.hooks.api.model.WeChatMessage
+import h.Hchat.hooks.items.script.ScriptNewFriendHook
 import h.Hchat.hooks.items.script.ScriptPluginRuntime
 import h.Hchat.utils.HLog
 import me.yun.silk.AacCodec
@@ -38,6 +39,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -53,7 +55,8 @@ object AutoReplyRuntime {
     private const val XIAOZHI_INPUT_CHANNELS = 1
     private const val XIAOZHI_INPUT_FRAME_DURATION_MS = 60
     private const val XIAOZHI_WAKE_TEXT_MAX_LENGTH = 10
-    private const val XIAOZHI_VOICE_STOP_GRACE_MS = 800L
+    private const val XIAOZHI_REPLY_TIMEOUT_MS = 60_000L
+    private const val XIAOZHI_TTS_STOP_GRACE_MS = 800L
     private const val XIAOZHI_SOCKET_IDLE_MS = 90_000L
     private const val XIAOZHI_OPUS_PCM_SAMPLE_RATE = 48000
     private const val XIAOZHI_SILK_SAMPLE_RATE = 24000
@@ -279,13 +282,23 @@ object AutoReplyRuntime {
         }
     }
 
-    fun handleNewFriend(context: Context, wxid: String, ticket: String, scene: Int) {
+    fun handleNewFriend(context: Context, event: ScriptNewFriendHook.NewFriendEvent) {
         val settings = AutoReplySettings(context)
         if (!settings.getBoolean(AutoReplySettings.KEY_AUTO_ACCEPT_ENABLE, false)) return
+        val account = WeChatApis.contact().account()?.selfWxId()?.takeIf { it.isNotBlank() } ?: return
+        val wxid = event.wxid
+        if (wxid == account || wxid.isBlank() || event.ticket.isBlank()) return
+        fun current() = settings.getBoolean(AutoReplySettings.KEY_AUTO_ACCEPT_ENABLE, false) &&
+            WeChatApis.contact().account()?.selfWxId() == account
         executor.execute {
             runCatching {
-                val verifyWxid = h.Hchat.hooks.items.script.ScriptNewFriendHook.resolveVerifyUsername(wxid, ticket, scene)
-                WeChatApis.contact().verifyUser()?.verifyUser(verifyWxid, ticket, scene)
+                if (!current()) return@runCatching
+                val verify = WeChatApis.contact().verifyUser() ?: return@runCatching
+                // 8.0.81 的原生同意页使用 Contact_User 和 room_name 构造验证请求。
+                val username = if (WeChatApis.version()?.versionName() == "8.0.81") wxid else event.verifyUsername
+                if (!verify.acceptRequest(username, event.ticket, event.scene, event.room) || !current()) {
+                    return@runCatching
+                }
                 modifyLabelIfNeeded(
                     wxid,
                     settings.getBoolean(AutoReplySettings.KEY_AUTO_ACCEPT_TAG_ENABLE, false),
@@ -294,7 +307,8 @@ object AutoReplyRuntime {
                 applyFriendLabels(settings, wxid, autoAcceptAutomationKeys)
                 applyFriendRemark(settings, wxid, autoAcceptAutomationKeys)
                 val delay = settings.getLong(AutoReplySettings.KEY_AUTO_ACCEPT_DELAY_MS, 2000L).coerceAtLeast(0L)
-                executeSteps(context, wxid, settings.autoAcceptSteps(), MessageContext(talker = wxid, sender = wxid), delay)
+                executeSteps(context, wxid, settings.autoAcceptSteps(), MessageContext(talker = wxid, sender = wxid),
+                    delay, stillEnabled = ::current)
             }.onFailure {
                 HLog.e("$TAG 好友申请处理失败: ${it.message}", it)
             }
@@ -347,6 +361,7 @@ object AutoReplyRuntime {
             content = content,
             msgId = message.getMsgId(),
             msgSvrId = message.message?.msgSvrId ?: 0L,
+            sourceMessage = message.message,
             group = group,
             atMe = isAtMeMessage(message),
             atAll = isAtAllMessage(message),
@@ -415,11 +430,7 @@ object AutoReplyRuntime {
                     var sent = false
                     parts.forEachIndexed { index, text ->
                         if (!workGuard.isCurrent()) return@forEachIndexed
-                        val currentSent = if (replyAsQuote && !text.contains("[AtWx=")) {
-                            submitReply { sendObservedQuote(target, message, text) }
-                        } else {
-                            sendText(target, text)
-                        }
+                        val currentSent = sendText(target, text, message.takeIf { replyAsQuote })
                         sent = currentSent || sent
                         if (index < parts.lastIndex) sleep(300L)
                     }
@@ -492,7 +503,7 @@ object AutoReplyRuntime {
         }
         return contextEpoch.ifCurrent(cycle, false, { WeChatApis.contact().account()?.selfWxId() == account }) {
             submitReply {
-                if (replyAsQuote) sendObservedQuote(target, message, answer) else sendText(target, answer)
+                sendText(target, answer, message.takeIf { replyAsQuote })
             }
         }
     }
@@ -510,44 +521,16 @@ object AutoReplyRuntime {
         fun current() = workGuard.isCurrent() && xiaozhiContext.isCurrent(cycle) && WeChatApis.contact().account()?.selfWxId() == account
         val question = aiQuestion(message)
         if (question.isBlank()) return false
-        val reply = requestXiaozhiReply(context, target, question, cycle = cycle, account = account)
-        val answer = reply.text
-        if (!reply.mergeVoiceSegments && reply.voiceSegments.isNotEmpty()) {
-            val media = WeChatApis.media()
-            var sentAny = false
-            try {
-                reply.voiceSegments.forEachIndexed { index, segment ->
-                    val path = segment.file.absolutePath
-                    if (isXiaozhiVoiceSendable(path) || path.endsWith(".silk", ignoreCase = true)) {
-                        val sent = xiaozhiContext.ifCurrent(cycle, false, { current() }) {
-                            submitReply { media?.sendVoice(target, path, segment.durationMs.coerceAtLeast(1000)) == true }
-                        }
-                        if (sent) sentAny = true
-                        if (index < reply.voiceSegments.lastIndex) sleep(300L)
-                    }
+        var sentAny = false
+        requestXiaozhiReply(context, target, question, cycle, account) { sentence ->
+            val sent = xiaozhiContext.ifCurrent(cycle, false, { current() }) {
+                submitReply {
+                    sendText(target, sentence, message.takeIf { replyAsQuote })
                 }
-            } finally {
-                reply.voiceSegments.forEach { segment -> runCatching { segment.file.delete() } }
             }
-            if (sentAny) return true
+            if (sent) sentAny = true
         }
-        if (reply.voicePath.isNotBlank()) {
-            if (isXiaozhiVoiceSendable(reply.voicePath) || reply.voicePath.endsWith(".silk", ignoreCase = true)) {
-                val sent = xiaozhiContext.ifCurrent(cycle, false, { current() }) {
-                    submitReply { WeChatApis.media()?.sendVoice(target, reply.voicePath, reply.durationMs.coerceAtLeast(1000)) == true }
-                }
-                runCatching { File(reply.voicePath).delete() }
-                if (sent) return true
-            }
-        }
-        if (answer.isBlank()) {
-            return false
-        }
-        return xiaozhiContext.ifCurrent(cycle, false, { current() }) {
-            submitReply {
-                if (replyAsQuote) sendObservedQuote(target, message, answer) else sendText(target, answer)
-            }
-        }
+        return sentAny
     }
 
     private fun sendXiaozhiVoiceReply(
@@ -562,7 +545,7 @@ object AutoReplyRuntime {
         fun current() = workGuard.isCurrent() && xiaozhiContext.isCurrent(cycle) && WeChatApis.contact().account()?.selfWxId() == account
         val question = aiQuestion(message)
         if (question.isBlank()) return false
-        val reply = requestXiaozhiReply(context, target, question, forceVoice = true, cycle = cycle, account = account)
+        val reply = requestXiaozhiReply(context, target, question, cycle, account, onSentence = null)
         val voiceSegments = reply.voiceSegments.ifEmpty {
             if (reply.voicePath.isNotBlank()) {
                 listOf(XiaozhiVoiceSegment(File(reply.voicePath), reply.durationMs.coerceAtLeast(1000)))
@@ -592,21 +575,6 @@ object AutoReplyRuntime {
 
     private fun aiQuestion(message: MessageContext): String =
         message.content.replace(Regex("""@[^\s]+\s+"""), "").trim()
-
-    private fun isXiaozhiVoiceSendable(path: String): Boolean {
-        val file = File(path)
-        if (!file.isFile || file.length() < 512L) return false
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(path)
-            val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-            !duration.isNullOrBlank() && (duration.toLongOrNull() ?: 0L) > 0L
-        } catch (_: Throwable) {
-            false
-        } finally {
-            runCatching { retriever.release() }
-        }
-    }
 
     private fun requestAi(account: String, talker: String, config: AutoReplyAiConfig, question: String, msgId: Long, msgSvrId: Long, cycle: String): String {
         if (account.isBlank()) return ""
@@ -652,14 +620,14 @@ object AutoReplyRuntime {
         context: Context,
         talker: String,
         question: String,
-        forceVoice: Boolean = false,
         cycle: String,
-        account: String
+        account: String,
+        onSentence: ((String) -> Unit)?
     ): XiaozhiReply {
         fun current() = xiaozhiContext.isCurrent(cycle) && WeChatApis.contact().account()?.selfWxId() == account
         if (!current()) return XiaozhiReply()
         val config = AutoReplySettings(context).xiaozhiConfig()
-        val collectVoice = forceVoice
+        val collectVoice = onSentence == null
         val serveUrl = config.serveUrl.trim()
         if (serveUrl.isBlank()) {
             showToast(context, "请先配置小智 WebSocket 地址")
@@ -680,27 +648,19 @@ object AutoReplyRuntime {
         } else {
             null
         }
-        val answerRef = AtomicReference("")
-        val answerBuilder = StringBuilder()
+        // WebSocket 只入队，微信发送由当前自动回复工作线程串行处理。空串标识本轮结束。
+        val sentences = LinkedBlockingQueue<String>()
         val audioFrames = mutableListOf<ByteArray>()
         val audioSegments = mutableListOf<List<ByteArray>>()
-        val latch = CountDownLatch(1)
         val socketSessionRef = AtomicReference<XiaozhiSocketSession?>()
         val finished = AtomicBoolean(false)
         val receivingAudio = AtomicBoolean(false)
         val ttsStarted = AtomicBoolean(false)
         val fallbackRef = AtomicReference<ScheduledFuture<*>?>()
-        val voiceStopRef = AtomicReference<ScheduledFuture<*>?>()
-        val requestRef = AtomicReference<XiaozhiSocketRequest?>()
-        val textCompletedEarly = AtomicBoolean(false)
+        val stopRef = AtomicReference<ScheduledFuture<*>?>()
         var sampleRate = 24000
         var channels = 1
         var frameDurationMs = 60
-        fun audioBytes(): Long {
-            val current = synchronized(audioFrames) { audioFrames.sumOf { it.size.toLong() } }
-            val segments = synchronized(audioSegments) { audioSegments.flatten().sumOf { it.size.toLong() } }
-            return current + segments
-        }
         fun appendAudio(bytes: ByteArray) {
             if (!collectVoice || bytes.isEmpty()) return
             synchronized(audioFrames) {
@@ -721,22 +681,16 @@ object AutoReplyRuntime {
             flushAudioSegment()
             return synchronized(audioSegments) { audioSegments.toList() }
         }
-        fun finish(closeSocket: Boolean = false, completeSocket: Boolean = true) {
-            if (finished.compareAndSet(false, true)) {
-                fallbackRef.getAndSet(null)?.cancel(false)
-                voiceStopRef.getAndSet(null)?.cancel(false)
-                latch.countDown()
-                val request = requestRef.get()
-                if (closeSocket) {
-                    socketSessionRef.get()?.close("reply failed")
-                } else if (completeSocket && request != null) {
-                    socketSessionRef.get()?.complete(request)
-                } else {
-                    socketSessionRef.get()?.touch()
-                }
+        fun finish(closeSocket: Boolean = false) {
+            if (!finished.compareAndSet(false, true)) return
+            fallbackRef.getAndSet(null)?.cancel(false)
+            stopRef.getAndSet(null)?.cancel(false)
+            try {
+                if (closeSocket) socketSessionRef.get()?.close("reply failed")
+            } finally {
+                sentences.offer("")
             }
         }
-        lateinit var socketRequest: XiaozhiSocketRequest
         fun applyAudioParams(audio: JSONObject?) {
             audio?.let {
                 sampleRate = it.optInt("sample_rate", sampleRate).coerceAtLeast(8000)
@@ -744,7 +698,7 @@ object AutoReplyRuntime {
                 frameDurationMs = it.optInt("frame_duration", frameDurationMs).coerceAtLeast(20)
             }
         }
-        socketRequest = XiaozhiSocketRequest(
+        val socketRequest = XiaozhiSocketRequest(
             onReady = ready@ { webSocket, audio ->
                 if (!current()) return@ready
                 mcpBridgeForRequest?.touch()
@@ -781,54 +735,29 @@ object AutoReplyRuntime {
                             }
                         }
                         "tts" -> {
+                            if (finished.get()) return@text
                             val state = obj.optString("state")
+                            if (state == "start" || state == "sentence_start") {
+                                ttsStarted.set(true)
+                                fallbackRef.getAndSet(null)?.cancel(false)
+                                stopRef.getAndSet(null)?.cancel(false)
+                            }
                             when (state) {
-                                "start" -> {
-                                    ttsStarted.set(true)
-                                    fallbackRef.getAndSet(null)?.cancel(false)
-                                    voiceStopRef.getAndSet(null)?.cancel(false)
-                                    receivingAudio.set(true)
-                                }
+                                "start" -> receivingAudio.set(true)
                                 "sentence_start" -> {
-                                    ttsStarted.set(true)
-                                    fallbackRef.getAndSet(null)?.cancel(false)
-                                    voiceStopRef.getAndSet(null)?.cancel(false)
                                     flushAudioSegment()
-                                    obj.optString("text").cleanAiText().takeIf { it.isNotBlank() }?.let {
-                                        synchronized(answerBuilder) {
-                                            if (answerBuilder.isNotEmpty()) answerBuilder.append('\n')
-                                            answerBuilder.append(it)
-                                            answerRef.set(answerBuilder.toString())
-                                        }
-                                        if (!collectVoice) {
-                                            textCompletedEarly.set(true)
-                                            finish(completeSocket = false)
-                                            scheduler.schedule({
-                                                if (textCompletedEarly.get()) {
-                                                    socketSessionRef.get()?.complete(socketRequest)
-                                                }
-                                            }, 10, TimeUnit.SECONDS)
-                                        }
-                                    }
+                                    val sentence = obj.optString("text").cleanAiText()
+                                    if (sentence.isNotBlank()) sentences.offer(sentence)
                                 }
-                                "sentence_end" -> {
-                                    flushAudioSegment()
-                                }
+                                "sentence_end" -> flushAudioSegment()
                                 "stop" -> {
                                     receivingAudio.set(false)
                                     flushAudioSegment()
-                                    if (collectVoice) {
-                                        voiceStopRef.getAndSet(null)?.cancel(false)
-                                        voiceStopRef.set(scheduler.schedule({
-                                            finish()
-                                        }, XIAOZHI_VOICE_STOP_GRACE_MS, TimeUnit.MILLISECONDS))
-                                    } else {
-                                        if (textCompletedEarly.get() && finished.get()) {
-                                            socketSessionRef.get()?.complete(socketRequest)
-                                        } else {
-                                            finish()
-                                        }
-                                    }
+                                    // 一轮回答可能包含多段 TTS，下一段开始时取消本次收尾。
+                                    stopRef.getAndSet(null)?.cancel(false)
+                                    stopRef.set(scheduler.schedule({
+                                        finish()
+                                    }, XIAOZHI_TTS_STOP_GRACE_MS, TimeUnit.MILLISECONDS))
                                 }
                             }
                         }
@@ -837,7 +766,7 @@ object AutoReplyRuntime {
             },
             onBytes = { bytes ->
                 mcpBridgeForRequest?.touch()
-                if (receivingAudio.get()) appendAudio(bytes.toByteArray())
+                if (collectVoice && receivingAudio.get()) appendAudio(bytes.toByteArray())
             },
             onFailure = { t, response ->
                 val responseText = response?.let { " code=${it.code} msg=${it.message}" }.orEmpty()
@@ -851,7 +780,6 @@ object AutoReplyRuntime {
                 finish()
             }
         )
-        requestRef.set(socketRequest)
         return runCatching {
             val socketSession = xiaozhiContext.ifCurrent(cycle, null as XiaozhiSocketSession?, { current() }) {
                 xiaozhiSocketSession(context, sessionKey, serveUrl, config, mcpEnabledForRequest).also {
@@ -859,10 +787,25 @@ object AutoReplyRuntime {
                     it.submit(socketRequest)
                 }
             } ?: return@runCatching XiaozhiReply()
-            if (!latch.await(60, TimeUnit.SECONDS)) {
-                finish(closeSocket = true)
-            }
-            if (!textCompletedEarly.get()) {
+            val voiceTranscript = StringBuilder()
+            val voiceDeadline = SystemClock.elapsedRealtime() + XIAOZHI_REPLY_TIMEOUT_MS
+            try {
+                while (true) {
+                    val timeout = if (collectVoice) voiceDeadline - SystemClock.elapsedRealtime() else XIAOZHI_REPLY_TIMEOUT_MS
+                    val sentence = sentences.poll(timeout, TimeUnit.MILLISECONDS)
+                    if (sentence == null) {
+                        finish(closeSocket = true)
+                        break
+                    }
+                    if (sentence.isEmpty()) break
+                    if (onSentence != null) {
+                        onSentence(sentence)
+                    } else {
+                        if (voiceTranscript.isNotEmpty()) voiceTranscript.append('\n')
+                        voiceTranscript.append(sentence)
+                    }
+                }
+            } finally {
                 socketSession.complete(socketRequest)
             }
             if (!current()) return@runCatching XiaozhiReply()
@@ -894,13 +837,10 @@ object AutoReplyRuntime {
                 maybeFallbackKugouTool(config, talker, question, requestStartAt)
             }
             XiaozhiReply(
-                text = answerRef.get(),
+                text = voiceTranscript.toString(),
                 voicePath = file?.takeIf { it.isFile && it.length() > 0L }?.absolutePath.orEmpty(),
-                voiceBytes = file?.length() ?: audioBytes(),
                 durationMs = durationMs,
-                voiceSegments = if (segmentConvertFailed || finalMergeVoiceSegments) emptyList() else voiceSegments,
-                mergeVoiceSegments = finalMergeVoiceSegments,
-                mergedSegmentCount = if (finalMergeVoiceSegments) voiceSegments.size else 0
+                voiceSegments = if (segmentConvertFailed || finalMergeVoiceSegments) emptyList() else voiceSegments
             )
         }.getOrElse {
             HLog.e("$TAG 小智AI 请求失败: ${it.message}", it)
@@ -1072,8 +1012,7 @@ object AutoReplyRuntime {
         }
 
         fun complete(request: XiaozhiSocketRequest) {
-            activeRequest.compareAndSet(request, null)
-            scheduleIdleClose()
+            if (activeRequest.compareAndSet(request, null) && !closed.get()) scheduleIdleClose()
         }
 
         fun touch() {
@@ -1109,6 +1048,7 @@ object AutoReplyRuntime {
         fun close(reason: String) {
             if (closed.compareAndSet(false, true)) {
                 xiaozhiSockets.remove(sessionKey, this)
+                activeRequest.getAndSet(null)?.onCancel?.invoke()
                 socketRef.getAndSet(null)?.close(1000, reason)
             }
         }
@@ -2458,15 +2398,18 @@ object AutoReplyRuntime {
             .replace("%atAll%", if (ctx.group) "[AtWx=$AT_ALL_WXID]" else "@所有人")
     }
 
-    // Upstream's quote API accepts a local ID. Resolve fast AddMsg events within the same chat first.
-    private fun sendObservedQuote(target: String, message: MessageContext, text: String): Boolean {
-        val store = WeChatApis.message().store() ?: return false
-        val local = if (message.msgId > 0L) store.getMessageById(message.msgId) else null
-        val source = local?.takeIf {
-            it.talker == target && (message.msgSvrId <= 0L || it.msgSvrId == message.msgSvrId)
-        } ?: if (message.msgSvrId > 0L) store.getMessageBySvrId(target, message.msgSvrId) else null
-        if (source == null || source.talker != target || source.msgId <= 0L || !workGuard.isCurrent()) return false
-        return WeChatApis.message().sender()?.sendQuote(target, source.msgId, text) == true
+    private fun quoteSource(talker: String, message: MessageContext): WeChatMessage? {
+        if (message.talker != talker) return null
+        val observed = message.sourceMessage
+        if (observed != null && observed.talker == talker && observed.msgSvrId > 0L &&
+            observed.msgSvrId == message.msgSvrId && observed.msgId == message.msgId
+        ) return observed
+        val store = WeChatApis.message().store() ?: return null
+        return when {
+            message.msgSvrId > 0L -> store.getMessageBySvrId(talker, message.msgSvrId)
+            message.msgId > 0L -> store.getMessageById(talker, message.msgId)
+            else -> null
+        }
     }
 
     private fun submitReply(action: () -> Boolean): Boolean = runCatching {
@@ -2475,7 +2418,7 @@ object AutoReplyRuntime {
         HLog.e("$TAG 提交回复失败: ${it.javaClass.simpleName}", it)
     }.getOrDefault(false)
 
-    private fun sendText(talker: String, content: String): Boolean {
+    private fun sendText(talker: String, content: String, quote: MessageContext? = null): Boolean {
         if (talker.isBlank() || content.isBlank()) return false
         val sender = WeChatApis.message().sender() ?: return false
         val atRegex = Regex("""\[AtWx=([^\]]+)]""")
@@ -2492,8 +2435,13 @@ object AutoReplyRuntime {
             }
             "@$name\u2005"
         }
+        val source = if (quote != null) quoteSource(talker, quote) ?: return false else null
         return submitReply {
-            if (atList.isEmpty()) sender.sendText(talker, text) else sender.sendTextWithAtList(talker, text, atList)
+            when {
+                source != null -> sender.sendQuote(talker, source, text, atList)
+                atList.isNotEmpty() -> sender.sendTextWithAtList(talker, text, atList)
+                else -> sender.sendText(talker, text)
+            }
         }
     }
 
@@ -2667,6 +2615,7 @@ object AutoReplyRuntime {
         val content: String = "",
         val msgId: Long = 0L,
         val msgSvrId: Long = 0L,
+        val sourceMessage: WeChatMessage? = null,
         val group: Boolean = false,
         val atMe: Boolean = false,
         val atAll: Boolean = false,
@@ -2678,11 +2627,8 @@ object AutoReplyRuntime {
     private data class XiaozhiReply(
         val text: String = "",
         val voicePath: String = "",
-        val voiceBytes: Long = 0L,
         val durationMs: Int = 0,
-        val voiceSegments: List<XiaozhiVoiceSegment> = emptyList(),
-        val mergeVoiceSegments: Boolean = false,
-        val mergedSegmentCount: Int = 0
+        val voiceSegments: List<XiaozhiVoiceSegment> = emptyList()
     )
 
     private data class XiaozhiVoiceSegment(

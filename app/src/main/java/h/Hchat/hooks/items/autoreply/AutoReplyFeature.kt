@@ -28,7 +28,7 @@ class AutoReplyFeature : BaseFeature() {
             }
             ScriptNewFriendHook.install(context)
             trackSubscription(ScriptNewFriendHook.subscribe { event ->
-                AutoReplyRuntime.handleNewFriend(context.hostContext(), event.wxid, event.ticket, event.scene)
+                AutoReplyRuntime.handleNewFriend(context.hostContext(), event)
             })
         }
     }
