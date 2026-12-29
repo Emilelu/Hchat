@@ -371,15 +371,126 @@ public final class WeChatDatabaseApi {
             storageObjectCache.put(cacheKey, msgStorage);
             return msgStorage;
         }
-        Object storage = getCoreStorage();
-        if (storage == null) return null;
-
-        Object found = findNestedStorageObject(
-                storage, owner, MAX_STORAGE_SEARCH_DEPTH, MAX_STORAGE_SEARCH_NODES);
-        if (found != null) {
-            storageObjectCache.put(cacheKey, found);
+        Object fromService = findMessengerServiceStorageObject(owner);
+        if (fromService != null) {
+            storageObjectCache.put(cacheKey, fromService);
+            return fromService;
         }
-        return found;
+        Object storage = getCoreStorage();
+        if (storage != null) {
+            Object found = findNestedStorageObject(
+                    storage, owner, MAX_STORAGE_SEARCH_DEPTH, MAX_STORAGE_SEARCH_NODES);
+            if (found != null) {
+                storageObjectCache.put(cacheKey, found);
+                return found;
+            }
+        }
+        Object directService = dexFinder != null
+                ? h.Hchat.hooks.api.media.WeChatInternalServices.getService(dexFinder, owner)
+                : null;
+        if (directService != null && owner.isInstance(directService)) {
+            storageObjectCache.put(cacheKey, directService);
+            return directService;
+        }
+        return null;
+    }
+
+    private Object findMessengerServiceStorageObject(Class<?> owner) {
+        if (dexFinder == null || owner == null) return null;
+        Method convGetter = dexFinder.conversationStorageGetterMethod;
+        if (convGetter != null
+                && !KavaReflector.isStatic(convGetter)
+                && convGetter.getParameterTypes().length == 0
+                && isCompatibleStorageReturnType(convGetter.getReturnType(), owner)) {
+            Object service = h.Hchat.hooks.api.media.WeChatInternalServices.getService(
+                    dexFinder, convGetter.getDeclaringClass());
+            if (service != null) {
+                Object value = KavaReflector.invoke(convGetter, service);
+                if (value != null && owner.isInstance(value)) {
+                    return value;
+                }
+            }
+        }
+        List<Class<?>> serviceClasses = new ArrayList<>(2);
+        if (convGetter != null && convGetter.getDeclaringClass() != null) {
+            serviceClasses.add(convGetter.getDeclaringClass());
+        }
+        Method contactGetter = dexFinder.contactStorageGetterMethod;
+        if (contactGetter != null
+                && contactGetter.getDeclaringClass() != null
+                && !serviceClasses.contains(contactGetter.getDeclaringClass())) {
+            serviceClasses.add(contactGetter.getDeclaringClass());
+        }
+        for (Class<?> serviceClass : serviceClasses) {
+            Object service = h.Hchat.hooks.api.media.WeChatInternalServices.getService(
+                    dexFinder, serviceClass);
+            Object resolved = findStorageInService(service, owner);
+            if (resolved != null) {
+                return resolved;
+            }
+        }
+        return null;
+    }
+
+    private Object findStorageInService(Object service, Class<?> owner) {
+        if (service == null || owner == null) return null;
+        if (owner.isInstance(service)) return service;
+        Class<?> cur = service.getClass();
+        while (cur != null && cur != Object.class) {
+            for (Field field : KavaReflector.declaredFields(cur)) {
+                if (KavaReflector.isStatic(field)) continue;
+                Class<?> fieldType = field.getType();
+                if (shouldSkipNestedFieldType(fieldType)) continue;
+                Object value = KavaReflector.readField(field, service);
+                if (value != null && owner.isInstance(value)) {
+                    return value;
+                }
+            }
+            cur = cur.getSuperclass();
+        }
+        List<Method> compatibleGetters = new ArrayList<>();
+        cur = service.getClass();
+        while (cur != null && cur != Object.class) {
+            for (Method candidate : KavaReflector.declaredMethods(cur)) {
+                if (KavaReflector.isStatic(candidate) || candidate.getParameterTypes().length != 0) {
+                    continue;
+                }
+                Class<?> returnType = candidate.getReturnType();
+                if (returnType == owner) {
+                    Object value = KavaReflector.invoke(candidate, service);
+                    if (value != null && owner.isInstance(value)) {
+                        return value;
+                    }
+                } else if (isCompatibleStorageReturnType(returnType, owner)) {
+                    compatibleGetters.add(candidate);
+                }
+            }
+            cur = cur.getSuperclass();
+        }
+        for (Method getter : compatibleGetters) {
+            Object value = KavaReflector.invoke(getter, service);
+            if (value != null && owner.isInstance(value)) {
+                return value;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isCompatibleStorageReturnType(Class<?> returnType, Class<?> owner) {
+        if (returnType == null
+                || owner == null
+                || returnType == void.class
+                || returnType == Object.class
+                || returnType.isPrimitive()
+                || returnType.isArray()) {
+            return false;
+        }
+        if (owner.isAssignableFrom(returnType)) {
+            return true;
+        }
+        return returnType.isAssignableFrom(owner)
+                && (returnType.isInterface()
+                        || returnType.getName().startsWith("com.tencent.mm.storage."));
     }
 
     public List<String> messageTables() {
