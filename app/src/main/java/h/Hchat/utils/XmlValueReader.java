@@ -11,6 +11,7 @@ public final class XmlValueReader {
 
     public static String getTagValue(String xml, String tag) {
         if (xml == null || xml.isEmpty() || tag == null || tag.isEmpty()) return "";
+        if (xml.indexOf('<') < 0 || !xml.contains("<" + tag + ">")) return "";
         String name = Pattern.quote(tag);
         // 闭合标签以 < 为边界，占有量词避免长文本及多片段的逐字符递归回溯。
         Matcher element = Pattern.compile("<!\\[CDATA\\[.*?\\]\\]>|<!--.*?-->|<" + name

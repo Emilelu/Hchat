@@ -13,7 +13,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.net.Uri
@@ -33,7 +32,7 @@ import h.Hchat.hooks.core.HookRegistry
 import h.Hchat.hooks.items.atallnotify.AtAllNotificationBlockRuntime
 import h.Hchat.hooks.items.atallnotify.AtAllNotificationBlockSettings
 import h.Hchat.hooks.items.customfriendavatar.CustomFriendAvatarSettings
-import h.Hchat.hooks.items.customfriendavatar.CustomFriendAvatarStore
+import h.Hchat.hooks.items.notification.NotificationAvatarLoader
 import h.Hchat.hooks.items.notification.NotificationNameResolver
 import h.Hchat.hooks.items.quickread.QuickMarkReadRuntime
 import h.Hchat.utils.HLog
@@ -44,8 +43,6 @@ import java.io.File
 import java.io.FileOutputStream
 import java.lang.reflect.Field
 import java.lang.reflect.Method
-import java.net.URL
-import java.security.MessageDigest
 import java.util.ArrayDeque
 import java.util.Calendar
 import java.util.concurrent.ConcurrentHashMap
@@ -107,10 +104,6 @@ object CustomNotificationRuntime {
         Thread(runnable, "Hchat-QuickReply").apply { isDaemon = true }
     }
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val avatarCache = object : android.util.LruCache<String, Bitmap>(2 * 1024 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
-    }
-    private val avatarMisses = ConcurrentHashMap.newKeySet<String>()
     private val nativeNotifyAt = ConcurrentHashMap<String, Long>()
     private val nativeHandledMessages = ConcurrentHashMap<NativeMessageKey, Long>()
     private val notificationDedupAt = ConcurrentHashMap<NotificationDedupKey, Long>()
@@ -119,7 +112,6 @@ object CustomNotificationRuntime {
     private val nativeMessageClasses = ConcurrentHashMap<Class<*>, Boolean>()
     private val nativeNotificationBuildStack = ThreadLocal<ArrayDeque<Boolean>>()
     private val nativeForegroundSoundBlockStack = ThreadLocal<ArrayDeque<Boolean>>()
-    @Volatile private var avatarRoot: String? = null
     @Volatile private var notificationActionReceiver: BroadcastReceiver? = null
     @Volatile private var lastManualSoundAt: Long = 0L
     @Volatile private var methodCachePrefs: android.content.SharedPreferences? = null
@@ -149,7 +141,8 @@ object CustomNotificationRuntime {
         if (message.isSystem || message.isPat() || message.isRecalled()) return
         if (isCurrentChatVisible(context, talker)) return
         if (isInMuteWindow(rule)) return
-        if (shouldSuppressByRule(rule, message)) return
+        if (rule.group && rule.blockAtAll && AtAllNotificationBlockRuntime.isAtAllMessage(message, talker)) return
+        if (rule.group && rule.blockAtMe && message.isAtMe) return
         val observedAt = SystemClock.elapsedRealtime()
         val msgSvrId = message.message?.msgSvrId ?: 0L
 
@@ -159,7 +152,7 @@ object CustomNotificationRuntime {
                 if (isHandledByNative(talker, msgSvrId, observedAt)) return@execute
                 if (wechatDoNotDisturbState(rule, talker) != false) return@execute
                 runCatching {
-                    val payload = buildPayload(context, rule, message)
+                    val payload = buildPayload(context, rule, message) ?: return@execute
                     sendNotification(context, rule, payload)
                 }.onFailure {
                     HLog.e("$TAG 发送自定义通知失败: ${it.message}", it)
@@ -763,30 +756,6 @@ object CustomNotificationRuntime {
         }
     }
 
-    private fun shouldSuppressByRule(
-        rule: CustomNotificationRule,
-        message: WeChatMessageObserveApi.ObservedMessage
-    ): Boolean {
-        if (!rule.group) return false
-        val talker = message.talker.ifBlank { message.getTalker() }
-        val senderId = message.sender.ifBlank { message.getSendTalker() }
-        val senderName = if (senderId.isNotBlank()) {
-            WeChatApis.contact().contacts()?.getGroupMemberDisplayName(rule.talker, senderId).orEmpty()
-        } else {
-            ""
-        }
-        val pureContent = message.message?.bodyContent().orEmpty().ifBlank { message.content }
-        if (rule.onlyMembers.isNotBlank() &&
-            !CustomNotificationSettings.memberRuleMatches(rule.onlyMembers, senderId, senderName, pureContent)
-        ) return true
-        if (rule.blockMembers.isNotBlank() &&
-            CustomNotificationSettings.memberRuleMatches(rule.blockMembers, senderId, senderName, pureContent)
-        ) return true
-        if (rule.blockAtAll && AtAllNotificationBlockRuntime.isAtAllMessage(message, talker)) return true
-        if (rule.blockAtMe && message.isAtMe) return true
-        return false
-    }
-
     private fun recordNativeMention(
         talker: String,
         msgSvrId: Long,
@@ -828,29 +797,37 @@ object CustomNotificationRuntime {
         context: Context,
         rule: CustomNotificationRule,
         message: WeChatMessageObserveApi.ObservedMessage
-    ): NotifyPayload {
-        var title = displayName(rule.talker).ifBlank { rule.label.ifBlank { rule.talker } }
+    ): NotifyPayload? {
+        val filterMembers = rule.group && (rule.onlyMembers.isNotBlank() || rule.blockMembers.isNotBlank())
+        val senderId = if (rule.group && (filterMembers || rule.showDetail)) {
+            message.sender.ifBlank { message.getSendTalker() }
+        } else {
+            ""
+        }
+        val senderName = if (senderId.isNotBlank()) {
+            WeChatApis.contact().contacts()?.getGroupMemberDisplayName(rule.talker, senderId).orEmpty()
+        } else {
+            ""
+        }
+        if (filterMembers) {
+            val content = message.message?.bodyContent().orEmpty().ifBlank { message.content }
+            if (rule.onlyMembers.isNotBlank() &&
+                !CustomNotificationSettings.memberRuleMatches(rule.onlyMembers, senderId, senderName, content)
+            ) return null
+            if (rule.blockMembers.isNotBlank() &&
+                CustomNotificationSettings.memberRuleMatches(rule.blockMembers, senderId, senderName, content)
+            ) return null
+        }
+        val title = displayName(rule.talker).ifBlank { rule.label.ifBlank { rule.talker } }
         var text = "[收到一条新消息]"
         if (rule.showDetail) {
             val detailText = messageDetailText(message).ifBlank { text }
-            if (rule.group) {
-                val senderId = message.sender.ifBlank { message.getSendTalker() }
-                val senderName = if (senderId.isNotBlank()) {
-                    WeChatApis.contact().contacts()?.getGroupMemberDisplayName(rule.talker, senderId).orEmpty()
-                } else {
-                    ""
-                }
-                title = displayName(rule.talker).ifBlank { rule.label.ifBlank { rule.talker } }
-                text = if (senderName.isNotBlank()) "$senderName: $detailText" else detailText
-            } else {
-                text = detailText
-            }
+            text = if (senderName.isNotBlank()) "$senderName: $detailText" else detailText
         }
         return NotifyPayload(
             title = title,
             text = text,
             unreadCount = activeCustomNotificationCount(context, rule.talker) + 1,
-            largeIcon = loadAvatarBitmap(context, rule.talker),
             whenMillis = message.createTime.takeIf { it > 0L } ?: System.currentTimeMillis(),
             msgId = message.getMsgId(),
             msgSvrId = message.message?.msgSvrId ?: 0L
@@ -874,7 +851,6 @@ object CustomNotificationRuntime {
             unreadCount = notification.extras?.getInt(EXTRA_UNREAD_COUNT, 0)
                 ?.takeIf { it > 0 }
                 ?: (activeCustomNotificationCount(context, rule.talker) + 1),
-            largeIcon = loadAvatarBitmap(context, rule.talker),
             whenMillis = notification.`when`.takeIf { it > 0L } ?: System.currentTimeMillis(),
             msgSvrId = notification.extras?.getLong(EXTRA_NATIVE_MSG_SVR_ID, 0L) ?: 0L,
             contentIntent = notification.contentIntent
@@ -1080,7 +1056,7 @@ object CustomNotificationRuntime {
             mergedLines.forEach { style.addLine(it) }
             builder.setStyle(style)
         }
-        payload.largeIcon?.let { builder.setLargeIcon(it) }
+        NotificationAvatarLoader.load(context, rule.talker)?.let { builder.setLargeIcon(it) }
         if (Build.VERSION.SDK_INT < 26) {
             var defaults = 0
             if (rule.vibrate) defaults = defaults or Notification.DEFAULT_VIBRATE
@@ -1615,103 +1591,10 @@ object CustomNotificationRuntime {
         return 0x4B000000 or (talker.hashCode() and 0x00ffffff)
     }
 
-
-    fun clearAvatarCache() {
-        avatarCache.evictAll()
-        avatarMisses.clear()
-    }
-
-    private fun loadAvatarBitmap(context: Context, talker: String): Bitmap? {
-        if (talker.isBlank()) return null
-        if (CustomFriendAvatarSettings.notificationsEnabled(context)) {
-            CustomFriendAvatarStore.loadBitmap(context, talker)?.let { return it }
-        }
-        avatarCache.get(talker)?.takeUnless { it.isRecycled }?.let { return it }
-        if (avatarMisses.contains(talker)) return null
-        val contacts = WeChatApis.contact().contacts()
-        val primary = contacts?.getAvatarUrl(talker, true).orEmpty()
-        val backup = contacts?.getAvatarUrl(talker, false).orEmpty()
-        val bitmap = avatarSources(context, talker, primary, backup).firstNotNullOfOrNull { source ->
-            loadBitmap(source)
-        }
-        if (bitmap != null && !bitmap.isRecycled) {
-            avatarMisses.remove(talker)
-            avatarCache.put(talker, bitmap)
-        } else {
-            if (avatarMisses.size >= 256) avatarMisses.clear()
-            avatarMisses.add(talker)
-        }
-        return bitmap
-    }
-
-    private fun avatarSources(context: Context, wxId: String, primary: String, backup: String): List<String> {
-        val result = LinkedHashSet<String>()
-        if (primary.isNotBlank()) result += primary
-        if (backup.isNotBlank()) result += backup
-        localAvatarPath(context, wxId, hd = false)?.let { result += it }
-        localAvatarPath(context, wxId, hd = true)?.let { result += it }
-        return result.toList()
-    }
-
-    private fun localAvatarPath(context: Context, wxId: String, hd: Boolean): String? {
-        val root = avatarRoot ?: resolveAvatarRoot().also { avatarRoot = it } ?: return null
-        val hash = md5Lower(wxId) ?: return null
-        return buildString {
-            append(root.trimEnd('/'))
-            append('/')
-            append(hash.substring(0, 2))
-            append('/')
-            append(hash.substring(2, 4))
-            append("/user_")
-            if (hd) append("hd_")
-            append(hash)
-            append(".png")
-        }.takeIf { File(it).exists() }
-    }
-
-    private fun resolveAvatarRoot(): String? {
-        val database = WeChatApis.database() ?: return null
-        val rows = runCatching { database.query("PRAGMA database_list", null) }.getOrDefault(emptyList())
-        for (row in rows) {
-            val filePath = row["file"]?.toString().orEmpty()
-            if (filePath.isBlank()) continue
-            val parent = File(filePath).parentFile ?: continue
-            val avatarDir = File(parent, "avatar")
-            if (avatarDir.isDirectory || parent.isDirectory) return avatarDir.absolutePath
-        }
-        return null
-    }
-
-    private fun loadBitmap(value: String): Bitmap? {
-        return runCatching {
-            if (value.startsWith("http://") || value.startsWith("https://")) {
-                val connection = URL(value).openConnection()
-                connection.connectTimeout = 3000
-                connection.readTimeout = 3000
-                connection.getInputStream().use { BitmapFactory.decodeStream(it) }
-            } else {
-                File(value).takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.absolutePath) }
-            }
-        }.getOrNull()
-    }
-
-    private fun md5Lower(value: String): String? {
-        return runCatching {
-            val digest = MessageDigest.getInstance("MD5").digest(value.toByteArray(Charsets.UTF_8))
-            buildString(digest.size * 2) {
-                for (b in digest) {
-                    append(((b.toInt() ushr 4) and 0xF).toString(16))
-                    append((b.toInt() and 0xF).toString(16))
-                }
-            }
-        }.getOrNull()
-    }
-
     private data class NotifyPayload(
         val title: String,
         val text: String,
         val unreadCount: Int,
-        val largeIcon: Bitmap?,
         val whenMillis: Long,
         val msgId: Long = 0L,
         val msgSvrId: Long = 0L,

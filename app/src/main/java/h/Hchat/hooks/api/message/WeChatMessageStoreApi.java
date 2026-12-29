@@ -121,17 +121,24 @@ public final class WeChatMessageStoreApi {
     public WeChatMessage getMessageById(long msgId) {
         if (msgId <= 0L) return null;
         for (String table : messageTables()) {
-            String quoted = quoteMessageTable(table);
-            if (TextUtils.isEmpty(quoted)) continue;
-            List<WeChatMessage> tableRows = queryMessages(
-                    "SELECT * FROM " + quoted + " WHERE msgId=? LIMIT 1",
-                    new String[]{String.valueOf(msgId)});
-            if (!tableRows.isEmpty()) return tableRows.get(0);
+            WeChatMessage message = getMessageByIdInTable(table, msgId);
+            if (message != null) return message;
         }
         List<WeChatMessage> rows = queryMessages(
                 "SELECT " + selectColumns() + " FROM message WHERE msgId=? LIMIT 1",
                 new String[]{String.valueOf(msgId)});
         return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    // 写入监听已知实际表名，直接按该表的本地 ID 回读，避免逐张探测分表。
+    WeChatMessage getMessageByIdInTable(String table, long msgId) {
+        if (msgId <= 0L) return null;
+        String quoted = quoteMessageTable(table);
+        if (TextUtils.isEmpty(quoted)) return null;
+        List<Map<String, Object>> rows = queryRows(
+                "SELECT * FROM " + quoted + " WHERE msgId=? LIMIT 1",
+                new String[]{String.valueOf(msgId)});
+        return rows.isEmpty() ? null : toMessage(rows.get(0));
     }
 
     public WeChatMessage getMessageBySvrId(String talker, long msgSvrId) {

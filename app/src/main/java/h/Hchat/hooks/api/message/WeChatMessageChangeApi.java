@@ -126,7 +126,7 @@ public final class WeChatMessageChangeApi {
     }
 
     private void onDatabaseChanged(DatabaseChange change) {
-        if (change == null || !isMessageTable(change.table)) return;
+        if (change == null || listeners.isEmpty() || !isMessageTable(change.table)) return;
         WeChatMessage message = resolveMessage(change);
         MessageChange event = new MessageChange(change, message);
         for (Listener listener : listeners) {
@@ -147,9 +147,10 @@ public final class WeChatMessageChangeApi {
     }
 
     private WeChatMessage resolveMessage(DatabaseChange change) {
+        if (change.isDelete()) return null;
         long msgId = resolveMsgId(change);
         if (msgId > 0 && messageStoreApi != null) {
-            WeChatMessage stored = messageStoreApi.getMessageById(msgId);
+            WeChatMessage stored = messageStoreApi.getMessageByIdInTable(change.table, msgId);
             if (stored != null) return stored;
         }
         if (change.values == null) return null;

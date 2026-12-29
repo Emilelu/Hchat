@@ -25,6 +25,7 @@ import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.api.conversation.WeChatConversationChangeApi
 import h.Hchat.hooks.api.contact.WeChatChatroomChangeApi
 import h.Hchat.hooks.api.contact.WeChatContactChangeApi
+import h.Hchat.hooks.api.runtime.WeChatDatabaseListenerApi
 import h.Hchat.hooks.core.ConversationMenuExtensionRegistry
 import h.Hchat.hooks.core.ConversationMenuExtensionTarget
 import h.Hchat.hooks.core.FeatureContext
@@ -45,7 +46,9 @@ import java.util.Collections
 import java.util.LinkedHashMap
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -101,12 +104,12 @@ object ConversationGroupRuntime {
     private const val CHILD_MENU_PIN_ID = 0x48434762
     private const val CHILD_MENU_BOTTOM_ID = 0x48434764
     private const val CONVERSATION_TOP_FLAG = 1L shl 62
+    private const val CHANGE_SYNC_WINDOW_MS = 250L
     private const val PARENT_FAILURE_HISTORY_MAX = 4096
     private const val PARENT_FAILURE_HISTORY_TTL_MS = 24 * 60 * 60 * 1000L
 
     private val initialized = AtomicBoolean(false)
-    private val syncScheduled = AtomicBoolean(false)
-    private val syncRequested = AtomicBoolean(false)
+    @Volatile private var pendingSync: ScheduledFuture<*>? = null
     private val hookedMethods = ConcurrentHashMap.newKeySet<Method>()
     private val menuBindings = Collections.synchronizedMap(
         WeakHashMap<MenuItem, ConversationMenuTarget>()
@@ -126,8 +129,12 @@ object ConversationGroupRuntime {
     private val shareRecentErrorLogAt = AtomicLong(0L)
     private val automaticAvatarSources = ConcurrentHashMap<String, String>()
     @Volatile private var effectiveConversationSnapshot: EffectiveConversationSnapshot? = null
-    private val executor = Executors.newSingleThreadExecutor { runnable ->
+    private val executor = ScheduledThreadPoolExecutor(1) { runnable ->
         Thread(runnable, "Hchat-ConversationGroup").apply { isDaemon = true }
+    }.apply {
+        removeOnCancelPolicy = true
+        setKeepAliveTime(15L, TimeUnit.SECONDS)
+        allowCoreThreadTimeOut(true)
     }
     private val lifecycleLock = Any()
     private val installGeneration = AtomicLong()
@@ -136,7 +143,7 @@ object ConversationGroupRuntime {
     private val lifecycleGeneration = AtomicLong()
     @Volatile private var runtimeActive = false
     @Volatile private var preferenceListener: SharedPreferences.OnSharedPreferenceChangeListener? = null
-    @Volatile private var conversationSubscription: WeChatConversationChangeApi.Subscription? = null
+    @Volatile private var conversationSubscription: WeChatDatabaseListenerApi.Subscription? = null
     @Volatile private var contactSubscription: WeChatContactChangeApi.Subscription? = null
     @Volatile private var chatroomSubscription: WeChatChatroomChangeApi.Subscription? = null
     @Volatile private var parentUpdateMethod: Method? = null
@@ -342,29 +349,29 @@ object ConversationGroupRuntime {
 
     @JvmStatic
     fun syncAsync(context: Context) {
+        scheduleSync(context, lifecycleGeneration.get(), 0L)
+    }
+
+    // 数据库变化按首次通知合并，持续收消息也能定期刷新。配置变化立即替换等待中的任务。
+    private fun scheduleSync(context: Context, generation: Long, delayMs: Long) {
         val appContext = context.applicationContext
-        val generation = synchronized(lifecycleLock) {
-            if (!runtimeActive) return
-            syncRequested.set(true)
-            if (!syncScheduled.compareAndSet(false, true)) return
-            lifecycleGeneration.get()
-        }
-        executor.execute {
-            try {
-                do {
-                    synchronized(lifecycleLock) {
-                        if (!isRuntimeGenerationActive(generation)) return@execute
-                        syncRequested.set(false)
-                    }
-                    runCatching { syncDatabase(appContext, generation) }
-                        .onFailure { HLog.e("$TAG 同步聊天分组失败: ${it.message}", it) }
-                } while (runtimeActive && generation == lifecycleGeneration.get() && syncRequested.get())
-            } finally {
-                syncScheduled.set(false)
-                if (runtimeActive && syncRequested.get()) {
-                    syncAsync(appContext)
-                }
+        synchronized(lifecycleLock) {
+            if (!isRuntimeGenerationActive(generation)) return
+            pendingSync?.let { pending ->
+                if (delayMs > 0L || pending.getDelay(TimeUnit.NANOSECONDS) <= 0L) return
+                pending.cancel(false)
             }
+            lateinit var task: ScheduledFuture<*>
+            task = executor.schedule({
+                synchronized(lifecycleLock) {
+                    if (pendingSync !== task || !isRuntimeGenerationActive(generation)) return@schedule
+                    // 开始读库前清空标记，执行期间到来的变化可再排一次。
+                    pendingSync = null
+                }
+                runCatching { syncDatabase(appContext, generation) }
+                    .onFailure { HLog.e("$TAG 同步聊天分组失败: ${it.message}", it) }
+            }, delayMs, TimeUnit.MILLISECONDS)
+            pendingSync = task
         }
     }
 
@@ -387,7 +394,8 @@ object ConversationGroupRuntime {
         contactSubscription = null
         chatroomSubscription = null
         initialized.set(false)
-        syncRequested.set(false)
+        pendingSync?.cancel(false)
+        pendingSync = null
         effectiveConversationSnapshot = null
         automaticAvatarSources.clear()
         synchronized(parentRestoreFailures) { parentRestoreFailures.clear() }
@@ -451,29 +459,33 @@ object ConversationGroupRuntime {
         }
         preferenceListener = listener
         prefs.registerOnSharedPreferenceChangeListener(listener)
-        conversationSubscription = WeChatApis.conversationChanges()?.subscribe { change ->
-            if (!runtimeActive || generation != lifecycleGeneration.get()) return@subscribe
-            val groups = ConversationGroupStore.load(context.hostContext())
-            val affectedTalkers = change?.affectedUsernames()?.toList().orEmpty()
-                .filterNot(::isVirtualTalker)
-            val hiddenNativeHome = effectiveConversationSnapshot?.hiddenHomeIds.orEmpty()
-                .any { it in ConversationGroupHomeVisibility.nativeParents }
-            val parentOnlyUpdate = change?.databaseChange?.values?.let { values ->
+        val host = context.hostContext()
+        fun shouldHandleChange(): Boolean = isRuntimeGenerationActive(generation) &&
+            pendingSync == null && ConversationGroupStore.isEnabled(host)
+
+        // 分组只用写入目标，直接读取变更参数，避免在微信写入线程逐条回查完整会话。
+        conversationSubscription = WeChatApis.databaseChanges()?.subscribe { change ->
+            if (!change?.table.equals("rconversation", ignoreCase = true) || !shouldHandleChange()) return@subscribe
+            val parentOnlyUpdate = change?.values?.let { values ->
                 values.containsKey("parentRef") && values.keySet().all {
                     it == "parentRef" || it == "username"
                 }
             } == true
-            if (!parentOnlyUpdate && affectedTalkers.isNotEmpty() &&
-                (groups.any { it.automaticGroupingEnabled } || affectedTalkers.any { talker ->
-                    talker.isNotBlank() &&
-                        ConversationGroupStore.conversationOwner(groups, talker) != null
-                } || hiddenNativeHome && affectedTalkers.any { it.startsWith("gh_") })) {
-                syncAsync(context.hostContext())
+            if (parentOnlyUpdate) return@subscribe
+            val affectedTalkers = WeChatConversationChangeApi.affectedUsernames(change).filterNot(::isVirtualTalker)
+            if (affectedTalkers.isEmpty()) return@subscribe
+            val groups = ConversationGroupStore.load(host)
+            val hiddenNativeHome = effectiveConversationSnapshot?.hiddenHomeIds.orEmpty()
+                .any { it in ConversationGroupHomeVisibility.nativeParents }
+            if (groups.any { it.automaticGroupingEnabled } || affectedTalkers.any { talker ->
+                    talker.isNotBlank() && ConversationGroupStore.conversationOwner(groups, talker) != null
+                } || hiddenNativeHome && affectedTalkers.any { it.startsWith("gh_") }) {
+                scheduleSync(host, generation, CHANGE_SYNC_WINDOW_MS)
             }
         }
         contactSubscription = WeChatApis.contactChanges()?.subscribe { change ->
-            if (!runtimeActive || generation != lifecycleGeneration.get()) return@subscribe
-            val groups = ConversationGroupStore.load(context.hostContext())
+            if (!shouldHandleChange()) return@subscribe
+            val groups = ConversationGroupStore.load(host)
             val databaseChange = change?.databaseChange
             val talker = change?.wxId().orEmpty().ifBlank {
                 databaseChange?.takeIf {
@@ -485,20 +497,20 @@ object ConversationGroupRuntime {
                 groups.any { it.unreadCountMode == ConversationGroupUnreadMode.EXCLUDE_MUTED } &&
                 (talker.isBlank() || ConversationGroupStore.conversationOwner(groups, talker) != null)
             if (!isVirtualTalker(talker) && (automaticGroupingChanged || mutedUnreadChanged)) {
-                syncAsync(context.hostContext())
+                scheduleSync(host, generation, CHANGE_SYNC_WINDOW_MS)
             }
         }
         chatroomSubscription = WeChatApis.chatroomChanges()?.subscribe {
-            if (!runtimeActive || generation != lifecycleGeneration.get()) return@subscribe
-            val groups = ConversationGroupStore.load(context.hostContext())
+            if (!shouldHandleChange()) return@subscribe
+            val groups = ConversationGroupStore.load(host)
             if (groups.any {
                     it.automaticGroupingEnabled ||
                         it.unreadCountMode == ConversationGroupUnreadMode.EXCLUDE_MUTED
                 }) {
-                syncAsync(context.hostContext())
+                scheduleSync(host, generation, CHANGE_SYNC_WINDOW_MS)
             }
         }
-        syncAsync(context.hostContext())
+        syncAsync(host)
     }
 
     private fun groupClickHook(method: Method): MethodHook {
@@ -1489,7 +1501,10 @@ object ConversationGroupRuntime {
         return result
     }
 
-    private fun loadRecords(ids: Collection<String>): Map<String, ConversationRecord> {
+    private fun loadRecords(
+        ids: Collection<String>,
+        needsMuteState: Set<String>
+    ): Map<String, ConversationRecord> {
         if (ids.isEmpty()) return emptyMap()
         val database = WeChatApis.database() ?: throw IllegalStateException("消息数据库不可用，保留现有归属")
         val conversationApi = WeChatApis.conversations()
@@ -1503,15 +1518,12 @@ object ConversationGroupRuntime {
             ) ?: throw IllegalStateException("读取分组会话失败，保留现有归属")
             try {
                 while (cursor.moveToNext()) {
-                    val row = cursor.columnNames.mapIndexedNotNull { index, column ->
-                        cursorValue(cursor, index)?.let { column to it }
-                    }.toMap()
-                    val username = value(row, "username")
+                    val username = cursor.getString(0).orEmpty()
                     if (username.isBlank()) continue
-                    val unreadCount = intValue(row, "unReadCount").coerceAtLeast(0)
-                    val unreadMuteCount = intValue(row, "unReadMuteCount").coerceAtLeast(0)
+                    val unreadCount = cursor.getInt(1).coerceAtLeast(0)
+                    val unreadMuteCount = cursor.getInt(2).coerceAtLeast(0)
                     val totalUnreadCount = maxOf(unreadCount, unreadMuteCount)
-                    val wechatMuted = if (totalUnreadCount > 0) {
+                    val wechatMuted = if (totalUnreadCount > 0 && username in needsMuteState) {
                         runCatching { conversationApi?.getWechatDoNotDisturbState(username) }
                             .getOrNull() ?: (unreadMuteCount > 0)
                     } else {
@@ -1521,14 +1533,14 @@ object ConversationGroupRuntime {
                         username = username,
                         unreadCount = totalUnreadCount,
                         wechatMuted = wechatMuted,
-                        status = intValue(row, "status"),
-                        isSend = intValue(row, "isSend"),
-                        conversationTime = longValue(row, "conversationTime"),
-                        content = value(row, "content"),
-                        messageType = intValue(row, "msgType"),
-                        flag = longValue(row, "flag"),
-                        digest = value(row, "digest"),
-                        digestUser = value(row, "digestUser")
+                        status = cursor.getInt(3),
+                        isSend = cursor.getInt(4),
+                        conversationTime = cursor.getLong(5),
+                        content = cursor.getString(6).orEmpty(),
+                        messageType = cursor.getString(7)?.toIntOrNull() ?: 0,
+                        flag = cursor.getLong(8),
+                        digest = cursor.getString(9).orEmpty(),
+                        digestUser = cursor.getString(10).orEmpty()
                     )
                     result[record.username] = record
                 }
@@ -1707,7 +1719,12 @@ object ConversationGroupRuntime {
                 effectiveConversationIds
             )
         }
-        val records = if (enabled) loadRecords(effectiveConversationIds.values.flatten()) else emptyMap()
+        // 父分组排除免打扰时，其所有后代也要参与统计，包括自动归拢的会话。
+        val needsMuteState = groups.asSequence()
+            .filter { it.unreadCountMode == ConversationGroupUnreadMode.EXCLUDE_MUTED }
+            .flatMap { descendantConversationIds(groups, it.id, effectiveConversationIds) }
+            .toHashSet()
+        val records = loadRecords(effectiveConversationIds.values.flatten(), needsMuteState)
         val activeGroups = if (enabled) {
             groups.mapNotNull { group ->
                 val state = snapshot(groups, group.id, records, effectiveConversationIds)
@@ -2748,12 +2765,6 @@ object ConversationGroupRuntime {
     }
 
     private fun value(row: Map<String, Any>, key: String): String = row[key]?.toString().orEmpty()
-
-    private fun intValue(row: Map<String, Any>, key: String): Int =
-        (row[key] as? Number)?.toInt() ?: value(row, key).toIntOrNull() ?: 0
-
-    private fun longValue(row: Map<String, Any>, key: String): Long =
-        (row[key] as? Number)?.toLong() ?: value(row, key).toLongOrNull() ?: 0L
 
     private class ConversationMenuTarget(activity: Activity, val talker: String) {
         val activity = WeakReference(activity)

@@ -31,11 +31,13 @@ object ScriptNewFriendHook {
         if (observeApi != null && observeApi.isAvailable()) {
             runCatching { observeApi.install() }
             observeApi.subscribe { message ->
-                handleMessage(ScriptMessageBean(message))
+                if (WeChatMessageTypes.normalize(message.type) == 37) handleMessage(ScriptMessageBean(message))
             }
         } else {
             context.eventBus().subscribe(Events.MessageReceived::class.java) { event ->
-                handleMessage(ScriptMessageBean(event))
+                if (WeChatMessageTypes.normalize(event.msgType?.toIntOrNull() ?: 0) == 37) {
+                    handleMessage(ScriptMessageBean(event))
+                }
             }
         }
         installed = true

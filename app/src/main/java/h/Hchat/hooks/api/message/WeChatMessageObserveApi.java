@@ -1,5 +1,6 @@
 package h.Hchat.hooks.api.message;
 
+import android.os.SystemClock;
 import android.text.TextUtils;
 
 import h.Hchat.event.EventBus;
@@ -13,8 +14,10 @@ import h.Hchat.hooks.api.model.WeChatPatMsg;
 import h.Hchat.hooks.api.model.WeChatQuoteMsg;
 import h.Hchat.hooks.api.model.WeChatTransferMsg;
 
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 业务级消息观察 API。
@@ -375,8 +378,8 @@ public final class WeChatMessageObserveApi {
     private final WeChatAccountApi accountApi;
     private final Logger logger;
     private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
-    private final ConcurrentHashMap<String, Long> recentOutgoing = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, Long> recentIncomingDatabaseMessages = new ConcurrentHashMap<>();
+    private final LinkedHashMap<String, Long> recentOutgoing = new LinkedHashMap<>();
+    private final LinkedHashMap<String, Long> recentIncomingDatabaseMessages = new LinkedHashMap<>();
     private volatile boolean installed;
     private volatile boolean pbLayerActive;
     private volatile boolean dbLayerActive;
@@ -552,39 +555,48 @@ public final class WeChatMessageObserveApi {
             key = "fallback:" + message.talker + ':' + message.type + ':' + createTime + ':'
                     + Integer.toHexString(message.content.hashCode());
         }
-        if (recentIncomingDatabaseMessages.putIfAbsent(key, now) != null) return false;
-        cleanupIncomingDatabaseMessages(now);
-        return true;
-    }
-
-    private void cleanupIncomingDatabaseMessages(long now) {
-        if (recentIncomingDatabaseMessages.size() < 1024) return;
-        recentIncomingDatabaseMessages.entrySet().removeIf(
-                entry -> now - entry.getValue() > INCOMING_DATABASE_DEDUP_TTL_MS);
+        synchronized (recentIncomingDatabaseMessages) {
+            return remember(recentIncomingDatabaseMessages, key, INCOMING_DATABASE_DEDUP_TTL_MS, false);
+        }
     }
 
     private void markOutgoing(String talker, String content) {
         if (TextUtils.isEmpty(talker) || TextUtils.isEmpty(content)) return;
-        recentOutgoing.put(outgoingKey(talker, content), System.currentTimeMillis());
-        cleanupRecentOutgoing();
+        String key = outgoingKey(talker, content);
+        synchronized (recentOutgoing) {
+            remember(recentOutgoing, key, OUTGOING_DEDUP_TTL_MS, true);
+        }
     }
 
     private boolean isRecentOutgoing(String talker, String content) {
         if (TextUtils.isEmpty(talker) || TextUtils.isEmpty(content)) return false;
-        Long time = recentOutgoing.get(outgoingKey(talker, content));
-        return time != null && System.currentTimeMillis() - time < 10000L;
+        String key = outgoingKey(talker, content);
+        synchronized (recentOutgoing) {
+            Long time = recentOutgoing.get(key);
+            return time != null && SystemClock.elapsedRealtime() - time < OUTGOING_DEDUP_TTL_MS;
+        }
     }
 
     private String outgoingKey(String talker, String content) {
         return talker + '\n' + content;
     }
 
-    private void cleanupRecentOutgoing() {
-        if (recentOutgoing.size() < 64) return;
-        long now = System.currentTimeMillis();
-        recentOutgoing.entrySet().removeIf(entry -> now - entry.getValue() > 10000L);
+    // 各自按写入时间排序。每次只清理过期的头部，长时间休眠后也限制单次清理量。
+    private static boolean remember(LinkedHashMap<String, Long> messages, String key, long ttl, boolean refresh) {
+        long now = SystemClock.elapsedRealtime();
+        Iterator<Map.Entry<String, Long>> entries = messages.entrySet().iterator();
+        for (int i = 0; i < 16 && entries.hasNext(); i++) {
+            if (now - entries.next().getValue() < ttl) break;
+            entries.remove();
+        }
+        Long previous = messages.get(key);
+        if (!refresh && previous != null && now - previous < ttl) return false;
+        if (previous != null) messages.remove(key);
+        messages.put(key, now);
+        return true;
     }
 
+    private static final long OUTGOING_DEDUP_TTL_MS = 10_000L;
     private static final long INCOMING_DATABASE_FRESHNESS_MS = 5L * 60L * 1000L;
     private static final long INCOMING_DATABASE_START_GRACE_MS = 10L * 1000L;
     private static final long INCOMING_DATABASE_DEDUP_TTL_MS = 60L * 60L * 1000L;

@@ -2,6 +2,7 @@ package h.Hchat.hooks.api.message;
 
 import h.Hchat.hooks.api.model.WeChatMessage;
 import h.Hchat.hooks.api.model.WeChatParsedMessage;
+import h.Hchat.utils.KavaReflector;
 import java.util.Objects;
 
 public final class ParserRegression {
@@ -121,6 +122,16 @@ public final class ParserRegression {
         equal("wxid_bob", result.talker, "direct talker unchanged");
         equal(false, result.groupMessage, "direct group flag unchanged");
         equal(null, PARSER.parseAddMsg(null, SELF), "null AddMsg unchanged");
+
+        int warmed = KavaReflector.fieldLookups;
+        for (int i = 0; i < 100; i++) {
+            String content = "member" + i + ":\nmessage " + i;
+            Object value = message(i % 2 == 0, 1, content, "", 0);
+            WeChatParsedMessage next = PARSER.parseAddMsg(value, SELF);
+            equal(content, next.content, "read fresh content from each instance");
+            equal("member" + i, next.sender, "read fresh sender from each instance");
+        }
+        equal(warmed, KavaReflector.fieldLookups, "reuse resolved and missing fields across both layouts");
         System.out.println("Message parser regression passed: " + checks + " checks");
     }
 }
