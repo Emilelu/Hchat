@@ -42,8 +42,9 @@ object ScriptSendButtonHook {
     private var inputTrackingHookInstalled = false
     private val chatFooterFieldCache = mutableMapOf<Class<*>, Field?>()
     private val inputFieldCache = mutableMapOf<Class<*>, Field?>()
-    private val noArgMethodCache = ConcurrentHashMap<String, Method>()
-    private val oneArgMethodCache = ConcurrentHashMap<String, Method>()
+    private val allFieldsCache = ConcurrentHashMap<Class<*>, List<Field>>()
+    private val noArgMethodCache = ConcurrentHashMap<String, CachedMethod>()
+    private val oneArgMethodCache = ConcurrentHashMap<String, CachedMethod>()
     private val handlers = CopyOnWriteArrayList<RegisteredHandler>()
     private val longPressStates = Collections.synchronizedMap(
         WeakHashMap<View, SendLongPressState>()
@@ -677,7 +678,7 @@ object ScriptSendButtonHook {
         var best: Field? = null
         var bestScore = 0
         for (field in allFields(clazz)) {
-            if (Modifier.isStatic(field.modifiers) || field.type.isPrimitive) continue
+            if (shouldSkipInputCandidateField(field)) continue
             KavaReflector.accessible(field)
             val value = KavaReflector.readField(field, chatFooter) ?: continue
             val score = inputScore(field, value, footerView)
@@ -691,6 +692,18 @@ object ScriptSendButtonHook {
             synchronized(inputFieldCache) { inputFieldCache[clazz] = resolved }
         }
         return resolved?.let { KavaReflector.readField(it, chatFooter) }
+    }
+
+    private fun shouldSkipInputCandidateField(field: Field): Boolean {
+        if (Modifier.isStatic(field.modifiers)) return true
+        val type = field.type
+        return type.isPrimitive ||
+            type.isArray ||
+            type == String::class.java ||
+            Number::class.java.isAssignableFrom(type) ||
+            type == Boolean::class.javaObjectType ||
+            type == Character::class.javaObjectType ||
+            type.isEnum
     }
 
     private fun inputScore(field: Field, value: Any, footerView: View?): Int {
@@ -732,39 +745,41 @@ object ScriptSendButtonHook {
     private fun findNoArgMethod(clazz: Class<*>?, name: String): Method? {
         if (clazz == null) return null
         val key = clazz.name + "#" + name
-        noArgMethodCache[key]?.let { return it }
+        noArgMethodCache[key]?.let { return it.method }
+        var resolved: Method? = null
         var current: Class<*>? = clazz
-        while (current != null && current != Any::class.java) {
+        while (current != null && current != Any::class.java && resolved == null) {
             for (method in KavaReflector.declaredMethods(current)) {
                 if (method.name == name && method.parameterTypes.isEmpty()) {
-                    val accessible = KavaReflector.accessible(method) ?: return null
-                    noArgMethodCache[key] = accessible
-                    return accessible
+                    resolved = KavaReflector.accessible(method)
+                    break
                 }
             }
             current = current.superclass
         }
-        return null
+        noArgMethodCache[key] = CachedMethod(resolved)
+        return resolved
     }
 
     private fun findOneArgMethod(clazz: Class<*>?, name: String, argType: Class<*>): Method? {
         if (clazz == null) return null
         val key = clazz.name + "#" + name + "#" + argType.name
-        oneArgMethodCache[key]?.let { return it }
+        oneArgMethodCache[key]?.let { return it.method }
+        var resolved: Method? = null
         var current: Class<*>? = clazz
-        while (current != null && current != Any::class.java) {
+        while (current != null && current != Any::class.java && resolved == null) {
             for (method in KavaReflector.declaredMethods(current)) {
                 if (method.name != name || method.parameterTypes.size != 1) continue
                 val paramType = method.parameterTypes[0]
                 if (wrap(paramType).isAssignableFrom(wrap(argType))) {
-                    val accessible = KavaReflector.accessible(method) ?: return null
-                    oneArgMethodCache[key] = accessible
-                    return accessible
+                    resolved = KavaReflector.accessible(method)
+                    break
                 }
             }
             current = current.superclass
         }
-        return null
+        oneArgMethodCache[key] = CachedMethod(resolved)
+        return resolved
     }
 
     private fun wrap(type: Class<*>): Class<*> {
@@ -784,14 +799,19 @@ object ScriptSendButtonHook {
     }
 
     private fun allFields(clazz: Class<*>?): List<Field> {
+        if (clazz == null) return emptyList()
+        allFieldsCache[clazz]?.let { return it }
         val result = ArrayList<Field>()
         var current = clazz
         while (current != null && current != Any::class.java) {
             result += KavaReflector.declaredFields(current)
             current = current.superclass
         }
+        allFieldsCache[clazz] = result
         return result
     }
+
+    private class CachedMethod(val method: Method?)
 
     internal data class RegisteredHandler(val id: String, val handler: Handler)
 

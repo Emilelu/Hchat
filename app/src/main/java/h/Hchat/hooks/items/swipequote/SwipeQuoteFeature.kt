@@ -89,18 +89,35 @@ private class SwipeQuoteAdapter(
 ) {
     private val itemMethodCache = ConcurrentHashMap<Class<*>, Method>()
     private val itemListFieldCache = ConcurrentHashMap<Class<*>, Field>()
-    private val holderRootFieldCache = ConcurrentHashMap<Class<*>, Field>()
-    private val newQuoteMethodCache = ConcurrentHashMap<Class<*>, Method>()
-    private val quoteInfoMethodCache = ConcurrentHashMap<Class<*>, Method>()
-    private val quoteIdMethodCache = ConcurrentHashMap<Class<*>, Method>()
-    private val quoteVisibilityMethodCache = ConcurrentHashMap<Class<*>, Method>()
+    private val holderRootFieldCache = ConcurrentHashMap<Class<*>, Cached<Field>>()
+    private val newQuoteMethodCache = ConcurrentHashMap<Class<*>, Cached<Method>>()
+    private val quoteInfoMethodsCache = ConcurrentHashMap<Class<*>, List<Method>>()
+    private val quoteIdMethodCache = ConcurrentHashMap<Class<*>, Cached<Method>>()
+    private val quoteVisibilityMethodCache = ConcurrentHashMap<Class<*>, Cached<Method>>()
+    private val taggedQuoteViewFieldCache = ConcurrentHashMap<Class<*>, Field>()
+    private val lastQuoteMsgIdGetterCache = ConcurrentHashMap<Class<*>, Cached<Method>>()
+    private val footerTextModeMethodsCache = ConcurrentHashMap<Class<*>, FooterTextModeMethods>()
+    private val footerChattingContextGetterCache = ConcurrentHashMap<Class<*>, Cached<Method>>()
+    private val chattingContextHostGetterCache = ConcurrentHashMap<Class<*>, Cached<Method>>()
+    private val chattingContextManagerFieldCache = ConcurrentHashMap<Class<*>, Cached<Field>>()
+    private val managerComponentGetterCache = ConcurrentHashMap<Class<*>, Cached<Method>>()
+    private val legacyQuoteStateFieldsCache = ConcurrentHashMap<Class<*>, LegacyQuoteStateFields>()
+    private val footerLastTextGetterCache = ConcurrentHashMap<Class<*>, Cached<Method>>()
     private val footerRefreshMethodCache = ConcurrentHashMap<Class<*>, List<Method>>()
-    private val voiceContentGetterCache = ConcurrentHashMap<Class<*>, Method?>()
+    private val realEditTextMethodCache = ConcurrentHashMap<Class<*>, Cached<Method>>()
+    private val toSendEtMethodCache = ConcurrentHashMap<Class<*>, Cached<Method>>()
+    private val contractViewGettersCache = ConcurrentHashMap<Class<*>, List<Method>>()
+    private val messageIdAccessorsCache = ConcurrentHashMap<Class<*>, List<MessageIdAccessor>>()
+    private val likelyNativeMessageCache = ConcurrentHashMap<Class<*>, Boolean>()
+    private val voiceContentGetterCache = ConcurrentHashMap<Class<*>, Cached<Method>>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val repeatVoiceExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "Hchat-SwipeRepeatVoice").apply { isDaemon = true }
     }
+    @Volatile private var legacyQuoteInterfaceClass: Cached<Class<*>>? = null
     @Volatile private var dexQuoteMethod: Method? = null
+    @Volatile private var dexQuoteLookupDone = false
+    private val quoteMethodPrewarmScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var lastFooterRef = WeakReference<Any>(null)
     private val rootTargets = Collections.synchronizedMap(WeakHashMap<View, QuoteTarget>())
     private val recyclerStates = Collections.synchronizedMap(WeakHashMap<View, TouchState>())
@@ -120,6 +137,7 @@ private class SwipeQuoteAdapter(
         val touchOk = installRecyclerDispatchHook()
         val footerOk = installFooterLifecycleHook()
         val doneOk = installRetransmitDoneHook()
+        prewarmQuoteMethod()
         return adapterOk && touchOk && footerOk && doneOk
     }
 
@@ -478,12 +496,20 @@ private class SwipeQuoteAdapter(
                     val view = param.thisObject as? View ?: return
                     val event = param.args?.getOrNull(0) as? MotionEvent ?: return
                     if (!isEnabled()) return
-                    val hit = findRecyclerTarget(view, event.x, event.y)
+                    val state = recyclerStates.getOrPut(view) { TouchState() }
+                    val action = event.actionMasked
+                    val hit = when {
+                        action == MotionEvent.ACTION_DOWN -> findRecyclerTarget(view, event.x, event.y)
+                        state.tracking && state.hit == null &&
+                            (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP) ->
+                            findRecyclerTarget(view, event.x, event.y)
+                        else -> null
+                    }
                     if (handleTouch(
                             view,
                             event,
                             hit,
-                            recyclerStates,
+                            state,
                             methodName == "onInterceptTouchEvent"
                         )) {
                         param.result = true
@@ -517,10 +543,9 @@ private class SwipeQuoteAdapter(
         view: View,
         event: MotionEvent,
         hit: QuoteHit?,
-        stateMap: MutableMap<View, TouchState>,
+        state: TouchState,
         fromIntercept: Boolean
     ): Boolean {
-        val state = stateMap.getOrPut(view) { TouchState() }
         if (event.actionMasked == MotionEvent.ACTION_MOVE &&
             state.lastEventTime == event.eventTime &&
             state.lastAction == event.actionMasked
@@ -560,6 +585,7 @@ private class SwipeQuoteAdapter(
                 if (!state.tracking) return false
                 if (state.triggered) return true
                 val activeHit = state.hit ?: hit ?: return false
+                if (state.hit == null) state.hit = activeHit
                 val dx = event.rawX - state.downX
                 val dy = event.rawY - state.downY
                 val quoteEnabled = isQuoteEnabled()
@@ -599,19 +625,9 @@ private class SwipeQuoteAdapter(
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val activeHit = state.hit ?: hit
-                val triggered = if (event.actionMasked == MotionEvent.ACTION_UP && state.armed && activeHit != null) {
-                    when (state.direction) {
-                        SwipeDirection.LEFT_QUOTE -> activeHit.row?.let { showNativeQuote(it, activeHit.target) } == true
-                        SwipeDirection.RIGHT_REPEAT -> repeatNativeMessage(activeHit.target)
-                        SwipeDirection.NONE -> false
-                    }
-                } else {
-                    false
-                }
-                if (triggered) {
-                    state.triggered = true
-                }
-                val consume = state.dragging || state.triggered
+                val direction = state.direction
+                val shouldTrigger = event.actionMasked == MotionEvent.ACTION_UP && state.armed && activeHit != null
+                val consume = state.dragging || state.triggered || shouldTrigger
                 resetSwipeVisual(state)
                 state.tracking = false
                 state.triggered = false
@@ -621,6 +637,13 @@ private class SwipeQuoteAdapter(
                 state.armed = false
                 state.hapticSent = false
                 view.parent?.requestDisallowInterceptTouchEvent(false)
+                if (shouldTrigger && activeHit != null) {
+                    when (direction) {
+                        SwipeDirection.LEFT_QUOTE -> activeHit.row?.let { showNativeQuote(it, activeHit.target) }
+                        SwipeDirection.RIGHT_REPEAT -> repeatNativeMessage(activeHit.target)
+                        SwipeDirection.NONE -> Unit
+                    }
+                }
                 return consume
             }
         }
@@ -674,20 +697,34 @@ private class SwipeQuoteAdapter(
         val footer = findChatFooterForQuote(row) as? View ?: return false
         val message = target.nativeMessage
         context.eventBus().post(Events.BeforeSwipeQuote(talker, target.msgId, message))
-        val legacy = if (invokeQuoteInfoMethod(footer, message)) {
-            invokeQuoteIdMethod(footer, target.msgId)
-            true
-        } else if (invokeNewQuoteMethod(footer, talker, target.msgId, message)) {
-            false
+        val preferNewQuote = dexQuoteMethod?.let { isCompatibleDeclaringClass(footer.javaClass, it) } == true
+        val legacy = if (preferNewQuote) {
+            when {
+                invokeNewQuoteMethod(footer, talker, target.msgId, message) -> false
+                invokeQuoteInfoMethod(footer, message) -> {
+                    invokeQuoteIdMethod(footer, target.msgId)
+                    true
+                }
+                invokeQuoteIdMethod(footer, target.msgId) -> true
+                else -> return false
+            }
         } else {
-            if (!invokeQuoteIdMethod(footer, target.msgId)) return false
-            true
+            when {
+                invokeQuoteInfoMethod(footer, message) -> {
+                    invokeQuoteIdMethod(footer, target.msgId)
+                    true
+                }
+                findQuoteInfoMethods(footer.javaClass).isNotEmpty() && invokeQuoteIdMethod(footer, target.msgId) -> true
+                invokeNewQuoteMethod(footer, talker, target.msgId, message) -> false
+                invokeQuoteIdMethod(footer, target.msgId) -> true
+                else -> return false
+            }
         }
         if (!hasQuote(footer, target.msgId)) return false
-        refreshQuoteUi(footer)
+        refreshQuoteUi(footer, message)
         if (legacy) refreshLegacyFooterComponent(footer, target.msgId)
         switchTextInputMode(footer)
-        requestKeyboardLater(footer, target.msgId, 80L, 0)
+        requestKeyboardLater(footer, target.msgId, 0L, 0)
         return true
     }
 
@@ -910,25 +947,26 @@ private class SwipeQuoteAdapter(
 
     private fun voiceContentGetter(source: Any): Method? {
         val clazz = source.javaClass
-        return voiceContentGetterCache.getOrPut(clazz) {
-            KavaReflector.declaredMethods(clazz)
-                .filter { method ->
-                    method.parameterTypes.isEmpty() &&
-                        method.returnType == String::class.java &&
-                        method.name in arrayOf("getContent", "j", "A1", "U1", "W0")
-                }
-                .mapNotNull { method ->
-                    val value = KavaReflector.invoke(method, source) as? String ?: return@mapNotNull null
-                    val score = voiceContentScore(value)
-                    if (score <= 0) null else method to score
-                }
-                .maxByOrNull { it.second }
-                ?.first
-                ?: arrayOf("getContent", "j", "A1", "U1", "W0").firstNotNullOfOrNull { name ->
-                    KavaReflector.findMethod(clazz, name)
-                        ?.takeIf { it.parameterTypes.isEmpty() && it.returnType == String::class.java }
-                }
-        }
+        voiceContentGetterCache[clazz]?.let { return it.value }
+        val resolved = KavaReflector.declaredMethods(clazz)
+            .filter { method ->
+                method.parameterTypes.isEmpty() &&
+                    method.returnType == String::class.java &&
+                    method.name in arrayOf("getContent", "j", "A1", "U1", "W0")
+            }
+            .mapNotNull { method ->
+                val value = KavaReflector.invoke(method, source) as? String ?: return@mapNotNull null
+                val score = voiceContentScore(value)
+                if (score <= 0) null else method to score
+            }
+            .maxByOrNull { it.second }
+            ?.first
+            ?: arrayOf("getContent", "j", "A1", "U1", "W0").firstNotNullOfOrNull { name ->
+                KavaReflector.findMethod(clazz, name)
+                    ?.takeIf { it.parameterTypes.isEmpty() && it.returnType == String::class.java }
+            }
+        voiceContentGetterCache[clazz] = Cached(resolved)
+        return resolved
     }
 
     private fun voiceContentScore(value: String): Int {
@@ -1026,24 +1064,29 @@ private class SwipeQuoteAdapter(
     }
 
     private fun findRootView(holder: Any): View? {
-        (KavaReflector.readField(holder, "itemView") as? View)?.let { return it }
         return KavaReflector.readField(findRootField(holder.javaClass), holder) as? View
     }
 
     private fun findRootField(clazz: Class<*>): Field? {
-        holderRootFieldCache[clazz]?.let { return it }
+        holderRootFieldCache[clazz]?.let { return it.value }
+        var fallbackViewField: Field? = null
         var current: Class<*>? = clazz
         while (current != null && current != Any::class.java) {
-            val field = KavaReflector.declaredFields(current).firstOrNull {
-                it.name == "itemView" || it.type == View::class.java
-            }
-            if (field != null) {
-                holderRootFieldCache[clazz] = field
-                return field
+            for (field in KavaReflector.declaredFields(current)) {
+                if (Modifier.isStatic(field.modifiers)) continue
+                if (field.name == "itemView" && View::class.java.isAssignableFrom(field.type)) {
+                    val accessible = KavaReflector.accessible(field)
+                    holderRootFieldCache[clazz] = Cached(accessible)
+                    return accessible
+                }
+                if (fallbackViewField == null && field.type == View::class.java) {
+                    fallbackViewField = KavaReflector.accessible(field)
+                }
             }
             current = current.superclass
         }
-        return null
+        holderRootFieldCache[clazz] = Cached(fallbackViewField)
+        return fallbackViewField
     }
 
     private fun adapterItem(adapter: Any, position: Int): Any? {
@@ -1111,15 +1154,51 @@ private class SwipeQuoteAdapter(
     }
 
     private fun messageId(msg: Any): Long {
-        for (name in arrayOf("getMsgId", "getMsgID", "getId")) {
-            val value = KavaReflector.invoke(KavaReflector.findMethod(msg.javaClass, name), msg)
-            parseLong(value)?.let { if (it > 0L) return it }
+        val accessors = messageIdAccessorsCache.getOrPut(msg.javaClass) {
+            resolveMessageIdAccessors(msg.javaClass)
         }
-        for (name in arrayOf("field_msgId", "msgId", "msgID", "id")) {
-            val value = KavaReflector.readField(msg, name)
+        for (accessor in accessors) {
+            val value = if (accessor.method != null) {
+                KavaReflector.invoke(accessor.method, msg)
+            } else {
+                KavaReflector.readField(accessor.field, msg)
+            }
             parseLong(value)?.let { if (it > 0L) return it }
         }
         return 0L
+    }
+
+    private fun resolveMessageIdAccessors(clazz: Class<*>): List<MessageIdAccessor> {
+        val methodsByName = HashMap<String, Method>()
+        val fieldsByName = HashMap<String, Field>()
+        var current: Class<*>? = clazz
+        while (current != null && current != Any::class.java) {
+            for (method in KavaReflector.declaredMethods(current)) {
+                if (Modifier.isStatic(method.modifiers) || method.parameterTypes.isNotEmpty()) continue
+                val name = method.name
+                if ((name == "getMsgId" || name == "getMsgID" || name == "getId") && !methodsByName.containsKey(name)) {
+                    KavaReflector.accessible(method)?.let { methodsByName[name] = it }
+                }
+            }
+            for (field in KavaReflector.declaredFields(current)) {
+                if (Modifier.isStatic(field.modifiers)) continue
+                val name = field.name
+                if ((name == "field_msgId" || name == "msgId" || name == "msgID" || name == "id") &&
+                    !fieldsByName.containsKey(name)
+                ) {
+                    KavaReflector.accessible(field)?.let { fieldsByName[name] = it }
+                }
+            }
+            current = current.superclass
+        }
+        val result = ArrayList<MessageIdAccessor>(4)
+        for (name in MESSAGE_ID_METHOD_NAMES) {
+            methodsByName[name]?.let { result.add(MessageIdAccessor(it, null)) }
+        }
+        for (name in MESSAGE_ID_FIELD_NAMES) {
+            fieldsByName[name]?.let { result.add(MessageIdAccessor(null, it)) }
+        }
+        return result
     }
 
     private fun resolveNativeMessage(source: Any): Any? {
@@ -1153,13 +1232,16 @@ private class SwipeQuoteAdapter(
     }
 
     private fun isLikelyNativeMessage(value: Any): Boolean {
-        val className = value.javaClass.name
-        return className.startsWith("com.tencent.mm.storage.") ||
-            KavaReflector.declaredMethods(value.javaClass).any { method ->
-                method.parameterTypes.isEmpty() &&
+        val clazz = value.javaClass
+        if (clazz.name.startsWith("com.tencent.mm.storage.")) return true
+        return likelyNativeMessageCache.getOrPut(clazz) {
+            KavaReflector.declaredMethods(clazz).any { method ->
+                !Modifier.isStatic(method.modifiers) &&
+                    method.parameterTypes.isEmpty() &&
                     (method.name == "getMsgId" || method.name == "getMsgID") &&
                     (method.returnType == java.lang.Long.TYPE || method.returnType == java.lang.Long::class.java)
             }
+        }
     }
 
     private fun parseLong(value: Any?): Long? {
@@ -1214,13 +1296,13 @@ private class SwipeQuoteAdapter(
         return null
     }
 
-    private fun refreshQuoteUi(footer: Any) {
+    private fun refreshQuoteUi(footer: Any, message: Any?) {
         val method = findQuoteVisibilityMethod(footer.javaClass)
         if (method != null && KavaReflector.invokeSuccessfully(method, footer, View.VISIBLE)) {
             refreshViewTree(footer as? View)
             return
         }
-        findTaggedQuoteView(footer)?.let { view ->
+        findTaggedQuoteView(footer, message)?.let { view ->
             view.visibility = View.VISIBLE
             refreshViewTree(view)
         }
@@ -1236,29 +1318,47 @@ private class SwipeQuoteAdapter(
     }
 
     private fun findLegacyQuoteComponent(footer: Any): Any? {
-        val chattingContext = KavaReflector.invokeMethod(footer, "getChattingContext") ?: return null
-        val chattingContextHost = KavaReflector.invokeMethod(chattingContext, "a") ?: return null
-        val manager = KavaReflector.readField(chattingContextHost, "c") ?: return null
-        val interfaces = KavaReflector.loadClass("rb4.i1", context.hostClassLoader())?.let { listOf(it) }
-            ?: emptyList()
-        for (interfaceClass in interfaces) {
-            val method = KavaReflector.findCompatibleMethod(manager.javaClass, "a", interfaceClass) ?: continue
-            val component = KavaReflector.invoke(method, manager, interfaceClass)
-            if (component != null && findFooterRefreshMethods(component.javaClass).isNotEmpty()) return component
-        }
+        val contextGetter = findZeroArgMethod(footerChattingContextGetterCache, footer.javaClass, "getChattingContext")
+            ?: return null
+        val chattingContext = KavaReflector.invoke(contextGetter, footer) ?: return null
+        val hostGetter = findZeroArgMethod(chattingContextHostGetterCache, chattingContext.javaClass, "a")
+            ?: return null
+        val chattingContextHost = KavaReflector.invoke(hostGetter, chattingContext) ?: return null
+        val managerField = findFieldCached(chattingContextManagerFieldCache, chattingContextHost.javaClass, "c")
+            ?: return null
+        val manager = KavaReflector.readField(managerField, chattingContextHost) ?: return null
+        val interfaceClass = resolveLegacyQuoteInterfaceClass() ?: return null
+        val method = managerComponentGetterCache.getOrPut(manager.javaClass) {
+            Cached(KavaReflector.findCompatibleMethod(manager.javaClass, "a", interfaceClass))
+        }.value ?: return null
+        val component = KavaReflector.invoke(method, manager, interfaceClass)
+        if (component != null && findFooterRefreshMethods(component.javaClass).isNotEmpty()) return component
         return null
     }
 
+    private fun resolveLegacyQuoteInterfaceClass(): Class<*>? {
+        legacyQuoteInterfaceClass?.let { return it.value }
+        val resolved = KavaReflector.loadClass("rb4.i1", context.hostClassLoader())
+        legacyQuoteInterfaceClass = Cached(resolved)
+        return resolved
+    }
+
     private fun writeLegacyQuoteState(component: Any, footer: Any, msgId: Long) {
-        val quoteField = KavaReflector.findFieldRecursive(component.javaClass, "i")
-        if (quoteField != null &&
-            (quoteField.type == java.lang.Long.TYPE || quoteField.type == java.lang.Long::class.java)
-        ) {
+        val fields = legacyQuoteStateFieldsCache.getOrPut(component.javaClass) {
+            val quoteField = KavaReflector.findFieldRecursive(component.javaClass, "i")?.takeIf {
+                it.type == java.lang.Long.TYPE || it.type == java.lang.Long::class.java
+            }
+            val textField = KavaReflector.findFieldRecursive(component.javaClass, "g")?.takeIf {
+                it.type == String::class.java
+            }
+            LegacyQuoteStateFields(quoteField, textField)
+        }
+        fields.quoteField?.let { quoteField ->
             KavaReflector.writeField(quoteField, component, msgId)
         }
-        val textField = KavaReflector.findFieldRecursive(component.javaClass, "g")
-        if (textField != null && textField.type == String::class.java) {
-            val text = KavaReflector.invokeMethod(footer, "getLastText") as? String ?: ""
+        fields.textField?.let { textField ->
+            val lastTextGetter = findZeroArgMethod(footerLastTextGetterCache, footer.javaClass, "getLastText")
+            val text = KavaReflector.invoke(lastTextGetter, footer) as? String ?: ""
             KavaReflector.writeField(textField, component, text)
         }
     }
@@ -1292,13 +1392,13 @@ private class SwipeQuoteAdapter(
     }
 
     private fun hasQuote(footer: View, msgId: Long): Boolean {
-        val getter = KavaReflector.findMethod(footer.javaClass, "getLastQuoteMsgId") ?: return true
+        val getter = findZeroArgMethod(lastQuoteMsgIdGetterCache, footer.javaClass, "getLastQuoteMsgId") ?: return true
         return (KavaReflector.invoke(getter, footer) as? Number)?.toLong() == msgId
     }
 
     private fun requestKeyboardLater(footer: View, msgId: Long, delay: Long, retry: Int) {
-        footer.postDelayed({
-            if (!footer.isAttachedToWindow || !footer.isShown || !hasQuote(footer, msgId)) return@postDelayed
+        val action = Runnable {
+            if (!footer.isAttachedToWindow || !footer.isShown || !hasQuote(footer, msgId)) return@Runnable
             val input = findNativeQuoteInput(footer)
             if (input != null && input.hasWindowFocus()) {
                 input.isFocusable = true
@@ -1307,47 +1407,147 @@ private class SwipeQuoteAdapter(
                 if (input.requestFocus()) {
                     if (input is EditText) input.setSelection(input.text?.length ?: 0)
                     val imm = input.context.getSystemService(InputMethodManager::class.java)
-                    if (imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT) == true) return@postDelayed
+                    if (imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT) == true) return@Runnable
                 }
             }
-            if (retry < 2) requestKeyboardLater(footer, msgId, 120L, retry + 1)
-        }, delay)
+            if (retry < 2) {
+                val nextDelay = if (retry == 0) 60L else 120L
+                requestKeyboardLater(footer, msgId, nextDelay, retry + 1)
+            }
+        }
+        if (delay <= 0L) {
+            footer.post(action)
+        } else {
+            footer.postDelayed(action, delay)
+        }
     }
 
     private fun switchTextInputMode(footer: Any) {
-        KavaReflector.invokeMethod(footer, "U0", true)
-        KavaReflector.invokeMethod(footer, "setToSendTextColor", true)
-        val method = KavaReflector.findMethod(footer.javaClass, "setMode", Integer.TYPE)
-            ?: KavaReflector.findMethod(footer.javaClass, "setMode", Int::class.java)
-            ?: return
-        if (KavaReflector.invokeSuccessfully(method, footer, 1)) return
-        KavaReflector.invokeSuccessfully(method, footer, 0)
+        val methods = findFooterTextModeMethods(footer.javaClass)
+        methods.enableTextInput?.let { KavaReflector.invoke(it, footer, true) }
+        methods.setToSendTextColor?.let { KavaReflector.invoke(it, footer, true) }
+        val setMode = methods.setMode ?: return
+        if (KavaReflector.invokeSuccessfully(setMode, footer, 1)) return
+        KavaReflector.invokeSuccessfully(setMode, footer, 0)
+    }
+
+    private fun findFooterTextModeMethods(clazz: Class<*>): FooterTextModeMethods {
+        footerTextModeMethodsCache[clazz]?.let { return it }
+        var enableTextInput: Method? = null
+        var setToSendTextColor: Method? = null
+        var setMode: Method? = null
+        var current: Class<*>? = clazz
+        while (current != null && current != Any::class.java &&
+            (enableTextInput == null || setToSendTextColor == null || setMode == null)
+        ) {
+            for (method in KavaReflector.declaredMethods(current)) {
+                if (Modifier.isStatic(method.modifiers)) continue
+                val types = method.parameterTypes
+                if (types.size != 1) continue
+                val arg = types[0]
+                when (method.name) {
+                    "U0" -> if (enableTextInput == null &&
+                        (arg == java.lang.Boolean.TYPE || arg == java.lang.Boolean::class.java)
+                    ) {
+                        enableTextInput = KavaReflector.accessible(method)
+                    }
+                    "setToSendTextColor" -> if (setToSendTextColor == null &&
+                        (arg == java.lang.Boolean.TYPE || arg == java.lang.Boolean::class.java)
+                    ) {
+                        setToSendTextColor = KavaReflector.accessible(method)
+                    }
+                    "setMode" -> if (setMode == null &&
+                        (arg == Integer.TYPE || arg == Int::class.java)
+                    ) {
+                        setMode = KavaReflector.accessible(method)
+                    }
+                }
+            }
+            current = current.superclass
+        }
+        val resolved = FooterTextModeMethods(enableTextInput, setToSendTextColor, setMode)
+        footerTextModeMethodsCache[clazz] = resolved
+        return resolved
     }
 
     private fun findNativeQuoteInput(footer: View): View? {
         val holder = ScriptSendButtonHook.findInputView(footer) ?: return null
         // MMFlexEditText 本身也是 View，输入连接由当前启用的内部编辑器持有。
-        val realEditor = KavaReflector.findMethod(holder.javaClass, "getRealEditText")
+        val realEditor = findZeroArgMethod(realEditTextMethodCache, holder.javaClass, "getRealEditText")
         val editor = KavaReflector.invoke(realEditor, holder) ?: holder
         fun usable(view: View): Boolean = view.isAttachedToWindow && view.isShown &&
             view.rootView === footer.rootView && view.onCheckIsTextEditor()
         if (editor is View && usable(editor)) return editor
-        val contract = KavaReflector.findMethod(footer.javaClass, "getToSendEt")?.returnType
+        val contract = findZeroArgMethod(toSendEtMethodCache, footer.javaClass, "getToSendEt")?.returnType
             ?: realEditor?.returnType
             ?: return null
         if (!contract.isInstance(editor)) return null
-        for (method in KavaReflector.declaredMethods(contract)) {
-            if (method.returnType != View::class.java || method.parameterCount != 0 || KavaReflector.isStatic(method)) continue
+        for (method in findContractViewGetters(contract)) {
             val view = KavaReflector.invoke(method, editor) as? View ?: continue
             if (usable(view)) return view
         }
         return null
     }
 
-    private fun findQuoteVisibilityMethod(clazz: Class<*>): Method? {
-        quoteVisibilityMethodCache[clazz]?.let { return it }
+    private fun findContractViewGetters(contract: Class<*>): List<Method> {
+        contractViewGettersCache[contract]?.let { return it }
+        val result = ArrayList<Method>()
+        for (method in KavaReflector.declaredMethods(contract)) {
+            if (method.returnType == View::class.java &&
+                method.parameterTypes.isEmpty() &&
+                !KavaReflector.isStatic(method)
+            ) {
+                KavaReflector.accessible(method)?.let { result.add(it) }
+            }
+        }
+        contractViewGettersCache[contract] = result
+        return result
+    }
+
+    private fun findZeroArgMethod(
+        cache: ConcurrentHashMap<Class<*>, Cached<Method>>,
+        clazz: Class<*>,
+        name: String
+    ): Method? {
+        cache[clazz]?.let { return it.value }
+        var resolved: Method? = null
         var current: Class<*>? = clazz
-        while (current != null && current != Any::class.java) {
+        while (current != null && current != Any::class.java && resolved == null) {
+            for (method in KavaReflector.declaredMethods(current)) {
+                if (!Modifier.isStatic(method.modifiers) &&
+                    method.name == name &&
+                    method.parameterTypes.isEmpty()
+                ) {
+                    resolved = KavaReflector.accessible(method)
+                    break
+                }
+            }
+            current = current.superclass
+        }
+        if (resolved == null) {
+            resolved = KavaReflector.findMethod(clazz, name)
+                ?.takeIf { !Modifier.isStatic(it.modifiers) && it.parameterTypes.isEmpty() }
+        }
+        cache[clazz] = Cached(resolved)
+        return resolved
+    }
+
+    private fun findFieldCached(
+        cache: ConcurrentHashMap<Class<*>, Cached<Field>>,
+        clazz: Class<*>,
+        name: String
+    ): Field? {
+        cache[clazz]?.let { return it.value }
+        val resolved = KavaReflector.findFieldRecursive(clazz, name)
+        cache[clazz] = Cached(resolved)
+        return resolved
+    }
+
+    private fun findQuoteVisibilityMethod(clazz: Class<*>): Method? {
+        quoteVisibilityMethodCache[clazz]?.let { return it.value }
+        var resolved: Method? = null
+        var current: Class<*>? = clazz
+        while (current != null && current != Any::class.java && resolved == null) {
             for (method in KavaReflector.declaredMethods(current)) {
                 val types = method.parameterTypes
                 if (method.returnType == Void.TYPE &&
@@ -1356,27 +1556,46 @@ private class SwipeQuoteAdapter(
                     types.size == 1 &&
                     (types[0] == Integer.TYPE || types[0] == Int::class.java)
                 ) {
-                    val accessible = KavaReflector.accessible(method)
-                    if (accessible != null) quoteVisibilityMethodCache[clazz] = accessible
-                    return accessible
+                    resolved = KavaReflector.accessible(method)
+                    break
                 }
             }
             current = current.superclass
         }
-        return null
+        quoteVisibilityMethodCache[clazz] = Cached(resolved)
+        return resolved
     }
 
-    private fun findTaggedQuoteView(footer: Any): View? {
+    private fun findTaggedQuoteView(footer: Any, message: Any?): View? {
+        taggedQuoteViewFieldCache[footer.javaClass]?.let { cachedField ->
+            val cachedView = KavaReflector.readField(cachedField, footer) as? View
+            if (cachedView != null && cachedView.tag != null) {
+                return cachedView
+            }
+        }
+        var fallbackField: Field? = null
+        var fallbackView: View? = null
         var current: Class<*>? = footer.javaClass
         while (current != null && current != Any::class.java) {
             for (field in KavaReflector.declaredFields(current)) {
-                if (!View::class.java.isAssignableFrom(field.type)) continue
+                if (Modifier.isStatic(field.modifiers) || !View::class.java.isAssignableFrom(field.type)) continue
                 val view = KavaReflector.readField(field, footer) as? View ?: continue
-                if (view.tag != null) return view
+                val tag = view.tag ?: continue
+                if (message != null && tag === message) {
+                    KavaReflector.accessible(field)?.let { taggedQuoteViewFieldCache[footer.javaClass] = it }
+                    return view
+                }
+                if (fallbackView == null) {
+                    fallbackField = field
+                    fallbackView = view
+                }
             }
             current = current.superclass
         }
-        return null
+        if (fallbackField != null) {
+            KavaReflector.accessible(fallbackField)?.let { taggedQuoteViewFieldCache[footer.javaClass] = it }
+        }
+        return fallbackView
     }
 
     private fun invokeNewQuoteMethod(footer: Any, talker: String, msgId: Long, nativeMessage: Any?): Boolean {
@@ -1387,56 +1606,61 @@ private class SwipeQuoteAdapter(
         ) {
             return true
         }
-        newQuoteMethodCache.remove(footer.javaClass)
-        if (method == dexQuoteMethod) dexQuoteMethod = null
+        if (method != dexQuoteMethod) {
+            newQuoteMethodCache.remove(footer.javaClass)
+        }
         return false
     }
 
     private fun findNewQuoteMethod(clazz: Class<*>): Method? {
-        dexLocatedQuoteMethod()?.takeIf { clazz.isAssignableFrom(it.declaringClass) || it.declaringClass.isAssignableFrom(clazz) }?.let {
-            return it
+        dexQuoteMethod?.takeIf { isCompatibleDeclaringClass(clazz, it) }?.let { return it }
+        if (!dexQuoteLookupDone) {
+            scheduleQuoteMethodPrewarmIfNeeded()
         }
-        newQuoteMethodCache[clazz]?.let { return it }
+        newQuoteMethodCache[clazz]?.let { return it.value }
+        var resolved: Method? = null
         var current: Class<*>? = clazz
-        while (current != null && current != Any::class.java) {
+        while (current != null && current != Any::class.java && resolved == null) {
             for (method in KavaReflector.declaredMethods(current)) {
-                val types = method.parameterTypes
-                if (method.returnType == Void.TYPE &&
-                    !Modifier.isStatic(method.modifiers) &&
-                    types.size == 3 &&
-                    types[0] == String::class.java &&
-                    (types[1] == java.lang.Long.TYPE || types[1] == java.lang.Long::class.java) &&
-                    !types[2].isPrimitive &&
-                    !types[2].name.startsWith("java.") &&
-                    !types[2].name.startsWith("android.")
-                ) {
-                    val accessible = KavaReflector.accessible(method)
-                    if (accessible != null) newQuoteMethodCache[clazz] = accessible
-                    return accessible
+                if (isNewQuoteSignature(method)) {
+                    resolved = KavaReflector.accessible(method)
+                    break
                 }
             }
             current = current.superclass
         }
-        return null
+        newQuoteMethodCache[clazz] = Cached(resolved)
+        return resolved
     }
 
-    private fun dexLocatedQuoteMethod(): Method? {
-        dexQuoteMethod?.let { return it }
+    private fun prewarmQuoteMethod() {
+        if (dexQuoteLookupDone) return
         val methodCacheKey = methodCacheKey()
         DexMethodCache.load(methodCachePrefs, methodCacheKey, context.hostClassLoader(), "quote_method")
             ?.takeIf { isNewQuoteCandidate(it) }
             ?.let {
                 dexQuoteMethod = KavaReflector.accessible(it)
-                return dexQuoteMethod
+                dexQuoteLookupDone = true
+                return
             }
+        // 旧版 ChatFooter（如 8.0.49）不存在三参引用方法，提前跳过以避免唤醒已空闲释放的 DexKit。
+        val footerClass = KavaReflector.loadClass(CHAT_FOOTER, context.hostClassLoader())
+        if (footerClass != null && !hasNewQuoteSignature(footerClass)) {
+            dexQuoteLookupDone = true
+            return
+        }
+        var searchSucceeded = false
         val located = runCatching {
-            context.dexKitBridge().findMethod(
+            val matches = context.dexKitBridge().findMethod(
                 org.luckypray.dexkit.query.FindMethod().apply {
                     matcher(org.luckypray.dexkit.query.matchers.MethodMatcher().apply {
+                        declaredClass(CHAT_FOOTER)
                         usingStrings(listOf("invalid quote msg id"))
                     })
                 }
-            ).firstNotNullOfOrNull { data ->
+            )
+            searchSucceeded = true
+            matches.firstNotNullOfOrNull { data ->
                 runCatching { data.getMethodInstance(context.hostClassLoader()) }.getOrNull()
                     ?.takeIf { method -> isNewQuoteCandidate(method) }
             }
@@ -1444,10 +1668,46 @@ private class SwipeQuoteAdapter(
         if (located != null) {
             dexQuoteMethod = KavaReflector.accessible(located)
             DexMethodCache.save(methodCachePrefs, methodCacheKey, "quote_method", located)
-        } else {
+            dexQuoteLookupDone = true
+        } else if (searchSucceeded) {
             DexMethodCache.clear(methodCachePrefs, methodCacheKey, "quote_method")
+            dexQuoteLookupDone = true
         }
-        return dexQuoteMethod
+    }
+
+    private fun scheduleQuoteMethodPrewarmIfNeeded() {
+        if (dexQuoteLookupDone || !quoteMethodPrewarmScheduled.compareAndSet(false, true)) return
+        DexInstallScheduler.schedule(QUOTE_METHOD_PREWARM_KEY, "左滑引用方法预热") {
+            prewarmQuoteMethod()
+            dexQuoteLookupDone
+        }
+    }
+
+    private fun hasNewQuoteSignature(clazz: Class<*>): Boolean {
+        var current: Class<*>? = clazz
+        while (current != null && current != Any::class.java) {
+            for (method in KavaReflector.declaredMethods(current)) {
+                if (isNewQuoteSignature(method)) return true
+            }
+            current = current.superclass
+        }
+        return false
+    }
+
+    private fun isNewQuoteSignature(method: Method): Boolean {
+        val types = method.parameterTypes
+        return method.returnType == Void.TYPE &&
+            !Modifier.isStatic(method.modifiers) &&
+            types.size == 3 &&
+            types[0] == String::class.java &&
+            (types[1] == java.lang.Long.TYPE || types[1] == java.lang.Long::class.java) &&
+            !types[2].isPrimitive &&
+            !types[2].name.startsWith("java.") &&
+            !types[2].name.startsWith("android.")
+    }
+
+    private fun isCompatibleDeclaringClass(clazz: Class<*>, method: Method): Boolean {
+        return clazz.isAssignableFrom(method.declaringClass) || method.declaringClass.isAssignableFrom(clazz)
     }
 
     private fun isNewQuoteCandidate(method: Method): Boolean {
@@ -1460,10 +1720,24 @@ private class SwipeQuoteAdapter(
 
     private fun invokeQuoteInfoMethod(footer: Any, nativeMessage: Any?): Boolean {
         if (nativeMessage == null) return false
+        val methods = findQuoteInfoMethods(footer.javaClass)
+        if (methods.isEmpty()) return false
+        for (method in methods) {
+            if (isAssignable(method.parameterTypes.firstOrNull(), nativeMessage) &&
+                KavaReflector.invokeSuccessfully(method, footer, nativeMessage)
+            ) {
+                return true
+            }
+        }
         for (message in nativeMessageCandidates(nativeMessage)) {
-            val method = findQuoteInfoMethod(footer.javaClass, message) ?: continue
-            if (KavaReflector.invokeSuccessfully(method, footer, message)) return true
-            quoteInfoMethodCache.remove(footer.javaClass)
+            if (message === nativeMessage) continue
+            for (method in methods) {
+                if (isAssignable(method.parameterTypes.firstOrNull(), message) &&
+                    KavaReflector.invokeSuccessfully(method, footer, message)
+                ) {
+                    return true
+                }
+            }
         }
         return false
     }
@@ -1475,8 +1749,10 @@ private class SwipeQuoteAdapter(
         var current: Class<*>? = source.javaClass
         while (current != null && current != Any::class.java) {
             for (field in KavaReflector.declaredFields(current)) {
+                if (Modifier.isStatic(field.modifiers) || shouldSkipCandidateFieldType(field.type)) continue
                 val value = KavaReflector.readField(field, source) ?: continue
                 if (value === source || result.any { it === value }) continue
+                if (shouldSkipCandidateValue(value)) continue
                 val className = value.javaClass.name
                 if (!className.startsWith("com.tencent.mm.storage.") && sourceMsgId <= 0L) continue
                 if (sourceMsgId > 0L && messageId(value) != sourceMsgId) continue
@@ -1487,8 +1763,42 @@ private class SwipeQuoteAdapter(
         return result
     }
 
-    private fun findQuoteInfoMethod(clazz: Class<*>, nativeMessage: Any): Method? {
-        quoteInfoMethodCache[clazz]?.takeIf { isAssignable(it.parameterTypes.firstOrNull(), nativeMessage) }?.let { return it }
+    private fun shouldSkipCandidateFieldType(type: Class<*>): Boolean {
+        return type.isPrimitive ||
+            type.isArray ||
+            type == String::class.java ||
+            Number::class.java.isAssignableFrom(type) ||
+            type == Boolean::class.javaObjectType ||
+            type == Character::class.javaObjectType ||
+            type.isEnum
+    }
+
+    private fun shouldSkipCandidateValue(value: Any): Boolean {
+        if (value is CharSequence ||
+            value is Number ||
+            value is Boolean ||
+            value is Char ||
+            value is Collection<*> ||
+            value is Map<*, *> ||
+            value is View ||
+            value is android.content.Context
+        ) {
+            return true
+        }
+        val clazz = value.javaClass
+        if (clazz.isPrimitive || clazz.isArray || clazz.isEnum) return true
+        val name = clazz.name
+        return name.startsWith("java.") ||
+            name.startsWith("javax.") ||
+            name.startsWith("android.") ||
+            name.startsWith("androidx.") ||
+            name.startsWith("kotlin.") ||
+            name.startsWith("kotlinx.")
+    }
+
+    private fun findQuoteInfoMethods(clazz: Class<*>): List<Method> {
+        quoteInfoMethodsCache[clazz]?.let { return it }
+        val result = ArrayList<Method>(1)
         var current: Class<*>? = clazz
         while (current != null && current != Any::class.java) {
             for (method in KavaReflector.declaredMethods(current)) {
@@ -1496,30 +1806,27 @@ private class SwipeQuoteAdapter(
                 if (method.returnType == Void.TYPE &&
                     !Modifier.isStatic(method.modifiers) &&
                     method.name == "setLastQuoteMsgInfo" &&
-                    types.size == 1 &&
-                    isAssignable(types[0], nativeMessage)
+                    types.size == 1
                 ) {
-                    val accessible = KavaReflector.accessible(method)
-                    if (accessible != null) quoteInfoMethodCache[clazz] = accessible
-                    return accessible
+                    KavaReflector.accessible(method)?.let { result.add(it) }
                 }
             }
             current = current.superclass
         }
-        return null
+        quoteInfoMethodsCache[clazz] = result
+        return result
     }
 
     private fun invokeQuoteIdMethod(footer: Any, msgId: Long): Boolean {
         val method = findQuoteIdMethod(footer.javaClass) ?: return false
-        if (KavaReflector.invokeSuccessfully(method, footer, msgId)) return true
-        quoteIdMethodCache.remove(footer.javaClass)
-        return false
+        return KavaReflector.invokeSuccessfully(method, footer, msgId)
     }
 
     private fun findQuoteIdMethod(clazz: Class<*>): Method? {
-        quoteIdMethodCache[clazz]?.let { return it }
+        quoteIdMethodCache[clazz]?.let { return it.value }
+        var resolved: Method? = null
         var current: Class<*>? = clazz
-        while (current != null && current != Any::class.java) {
+        while (current != null && current != Any::class.java && resolved == null) {
             for (method in KavaReflector.declaredMethods(current)) {
                 val types = method.parameterTypes
                 if (method.returnType == Void.TYPE &&
@@ -1528,14 +1835,14 @@ private class SwipeQuoteAdapter(
                     types.size == 1 &&
                     (types[0] == java.lang.Long.TYPE || types[0] == java.lang.Long::class.java)
                 ) {
-                    val accessible = KavaReflector.accessible(method)
-                    if (accessible != null) quoteIdMethodCache[clazz] = accessible
-                    return accessible
+                    resolved = KavaReflector.accessible(method)
+                    break
                 }
             }
             current = current.superclass
         }
-        return null
+        quoteIdMethodCache[clazz] = Cached(resolved)
+        return resolved
     }
 
     private fun isAssignable(parameterType: Class<*>?, value: Any?): Boolean {
@@ -1580,6 +1887,21 @@ private class SwipeQuoteAdapter(
             SwipeDirection.NONE -> Float.MAX_VALUE
         }
     }
+
+    private class Cached<T>(val value: T?)
+
+    private class MessageIdAccessor(val method: Method?, val field: Field?)
+
+    private data class FooterTextModeMethods(
+        val enableTextInput: Method?,
+        val setToSendTextColor: Method?,
+        val setMode: Method?
+    )
+
+    private data class LegacyQuoteStateFields(
+        val quoteField: Field?,
+        val textField: Field?
+    )
 
     private class QuoteHit(row: View, val target: QuoteTarget) {
         private val rowRef = WeakReference(row)
@@ -1632,9 +1954,12 @@ private class SwipeQuoteAdapter(
         const val CHAT_FOOTER = "com.tencent.mm.pluginsdk.ui.chat.ChatFooter"
         const val MSG_RETRANSMIT_UI = "com.tencent.mm.ui.transmit.MsgRetransmitUI"
         const val EXTRA_HCHAT_SILENT_REPEAT = "hchat_silent_repeat"
+        const val QUOTE_METHOD_PREWARM_KEY = "swipe_quote:quote_method"
         const val MENU_REPEAT_ID = SingleMessageMenuLocator.HCHAT_REPEAT_MENU_ITEM_ID
         const val MENU_REPEAT_TITLE = "复读[H]"
         const val DEFAULT_VOICE_DURATION_MS = 1000
+        val MESSAGE_ID_METHOD_NAMES = arrayOf("getMsgId", "getMsgID", "getId")
+        val MESSAGE_ID_FIELD_NAMES = arrayOf("field_msgId", "msgId", "msgID", "id")
         val RECYCLER_VIEW_CLASSES = arrayOf(
             "androidx.recyclerview.widget.RecyclerView",
             "android.support.v7.widget.RecyclerView"
