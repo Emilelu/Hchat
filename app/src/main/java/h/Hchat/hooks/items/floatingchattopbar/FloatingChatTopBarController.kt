@@ -431,7 +431,9 @@ internal class FloatingChatTopBarController(
         host.postOnAnimation(resumeRefreshRunnable)
     }
 
-    fun destroy() {
+    fun destroy() = destroy(deferViewRemoval = false)
+
+    fun destroy(deferViewRemoval: Boolean) {
         checkMainThread()
         if (destroyed) return
         destroyed = true
@@ -443,8 +445,6 @@ internal class FloatingChatTopBarController(
         detachListeners()
         attached = false
         restore()
-        (host.parent as? ViewGroup)?.removeView(host)
-        (bannerHost.parent as? ViewGroup)?.removeView(bannerHost)
         runCatching { composeView.disposeComposition() }
         runCatching { bannerComposeView.disposeComposition() }
         refsCache = null
@@ -457,6 +457,25 @@ internal class FloatingChatTopBarController(
         bannerOwner.clear(bannerComposeView)
         bannerOwner.clear(bannerHost)
         bannerOwner.destroy()
+        runCatching { host.removeAllViews() }
+        runCatching { bannerHost.removeAllViews() }
+        detachOverlayHost(host, deferViewRemoval)
+        detachOverlayHost(bannerHost, deferViewRemoval)
+    }
+
+    private fun detachOverlayHost(view: View, deferViewRemoval: Boolean) {
+        if (view.visibility != View.GONE) {
+            view.visibility = View.GONE
+        }
+        val removeFromParent = {
+            runCatching { (view.parent as? ViewGroup)?.removeView(view) }
+            Unit
+        }
+        if (deferViewRemoval) {
+            android.os.Handler(Looper.getMainLooper()).post(removeFromParent)
+        } else {
+            removeFromParent()
+        }
     }
 
     private var subscribedVtoRef: WeakReference<ViewTreeObserver>? = null

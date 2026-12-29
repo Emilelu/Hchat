@@ -1089,7 +1089,7 @@ object MiuixSettingsPage {
             }
             activityBackHooks.clear()
         }
-        fun closePage() {
+        fun closePage(deferViewRemoval: Boolean = false) {
             if (closed) return
             closed = true
             hostTag.close = null
@@ -1097,18 +1097,28 @@ object MiuixSettingsPage {
             agentExitHandler = null
             settingsBackHandlers.clear()
             unhookActivityBack()
+            page.visibility = View.GONE
             runCatching {
                 page.findViewById<ComposeView>(android.R.id.content)?.disposeComposition()
             }.onFailure {
                 h.Hchat.utils.HLog.e("[Hchat:MiuixSettings] 销毁页面 Composition 失败: ${it.message}", it)
             }
-            runCatching {
-                if (page.parent === decor) decor.removeView(page)
-            }.onFailure {
-                h.Hchat.utils.HLog.e("[Hchat:MiuixSettings] 移除页面失败: ${it.message}", it)
-            }
             runCatching { owner.destroy() }.onFailure {
                 h.Hchat.utils.HLog.e("[Hchat:MiuixSettings] 销毁页面 Owner 失败: ${it.message}", it)
+            }
+            runCatching { page.removeAllViews() }
+            val removePage = {
+                runCatching {
+                    if (page.parent === decor) decor.removeView(page)
+                }.onFailure {
+                    h.Hchat.utils.HLog.e("[Hchat:MiuixSettings] 移除页面失败: ${it.message}", it)
+                }
+                Unit
+            }
+            if (deferViewRemoval) {
+                Handler(Looper.getMainLooper()).post(removePage)
+            } else {
+                removePage()
             }
         }
         fun handleBack() {
@@ -1183,7 +1193,7 @@ object MiuixSettingsPage {
                 override fun onViewAttachedToWindow(view: View) = Unit
                 override fun onViewDetachedFromWindow(view: View) {
                     // 宿主销毁或外部移除页面也必须释放全局返回 Hook 和私有 Owner。
-                    closePage()
+                    closePage(deferViewRemoval = true)
                 }
             })
             setBackgroundColor(if (isDarkMode(activity)) AndroidColor.BLACK else AndroidColor.WHITE)
