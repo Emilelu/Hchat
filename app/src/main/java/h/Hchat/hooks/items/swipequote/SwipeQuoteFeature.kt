@@ -217,9 +217,9 @@ private class SwipeQuoteAdapter(
         return message.isQuote() ||
             message.isVoice() ||
             WeChatRetransmitPayloadFactory.isRetransmittableAppMessage(message) ||
-            message.isText() ||
+            WeChatMessageTypes.isChatText(message.type) ||
             message.isShareCard() ||
-            message.isImage() ||
+            WeChatMessageTypes.isChatImage(message.type) ||
             message.isEmoji() ||
             message.isLocation() ||
             message.isVideo() ||

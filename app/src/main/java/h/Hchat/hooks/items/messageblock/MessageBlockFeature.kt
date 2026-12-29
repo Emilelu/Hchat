@@ -251,7 +251,7 @@ class MessageBlockFeature : BaseFeature() {
     }
 
     private fun isTextLikeMessage(message: WeChatMessage): Boolean {
-        if (message.isText()) return true
+        if (WeChatMessageTypes.isChatText(message.type)) return true
         if (!message.isQuote()) return false
         return runCatching { message.getQuoteMsg()?.title?.isNotBlank() == true }
             .getOrDefault(false)
@@ -282,8 +282,8 @@ class MessageBlockFeature : BaseFeature() {
         return when {
             token == MessageBlockSettings.TYPE_TEXT || token == "文字" || token == "文本" -> isTextLikeMessage(message)
             token == MessageBlockSettings.TYPE_QUOTE || token == "引用" || token == "引用消息" -> message.isQuote()
-            token == MessageBlockSettings.TYPE_IMAGE || token == "图片" -> message.isImage()
-            token == MessageBlockSettings.TYPE_VIDEO || token == "视频" || token == "小视频" -> message.isVideo()
+            token == MessageBlockSettings.TYPE_IMAGE || token == "图片" -> WeChatMessageTypes.isChatImage(message.type)
+            token == MessageBlockSettings.TYPE_VIDEO || token == "视频" || token == "小视频" -> WeChatMessageTypes.isChatVideo(message.type)
             token == MessageBlockSettings.TYPE_VOICE || token == "语音" -> message.isVoice()
             token == MessageBlockSettings.TYPE_LINK || token == "链接" || token == "文章" || token == "文章/链接" || token == "文件" -> message.isLink() || message.isFile() || message.isNote()
             token == MessageBlockSettings.TYPE_MUSIC || token == "音乐" -> message.isMusic()
@@ -292,7 +292,7 @@ class MessageBlockFeature : BaseFeature() {
             token == MessageBlockSettings.TYPE_EMOJI || token == "表情" || token == "动画表情" -> message.isEmoji()
             token == MessageBlockSettings.TYPE_RED_PACKET || token == "redpacket" || token == "红包" -> message.isRedPacket()
             token == MessageBlockSettings.TYPE_TRANSFER || token == "转账" -> message.isTransfer()
-            token == MessageBlockSettings.TYPE_VOIP || token == "通话" || token == "视频/语音聊天" || token == "视频语音聊天" || token == "视频聊天" || token == "语音聊天" -> message.isVoip()
+            token == MessageBlockSettings.TYPE_VOIP || token == "通话" || token == "视频/语音聊天" || token == "视频语音聊天" || token == "视频聊天" || token == "语音聊天" -> WeChatMessageTypes.isAddMsgVoip(message.type)
             token == MessageBlockSettings.TYPE_LOCATION || token == "位置" || token == "地图" || token == "地图位置" -> message.isLocation()
             token == MessageBlockSettings.TYPE_SYSTEM || token == "系统" -> message.isSystem()
             token == MessageBlockSettings.TYPE_PAT || token == "拍一拍" -> message.isPat()
@@ -306,8 +306,8 @@ class MessageBlockFeature : BaseFeature() {
     private fun isKnownMessageType(message: WeChatMessage): Boolean {
         return isTextLikeMessage(message) ||
             message.isQuote() ||
-            message.isImage() ||
-            message.isVideo() ||
+            WeChatMessageTypes.isChatImage(message.type) ||
+            WeChatMessageTypes.isChatVideo(message.type) ||
             message.isVoice() ||
             message.isLink() ||
             message.isFile() ||
@@ -318,7 +318,7 @@ class MessageBlockFeature : BaseFeature() {
             message.isEmoji() ||
             message.isRedPacket() ||
             message.isTransfer() ||
-            message.isVoip() ||
+            WeChatMessageTypes.isAddMsgVoip(message.type) ||
             message.isLocation() ||
             message.isSystem() ||
             message.isPat() ||

@@ -137,16 +137,16 @@ object KeywordNotificationRuntime {
     private fun kindOf(message: WeChatMessage): String {
         return when {
             message.isQuote() -> WeChatMessageObserveApi.Kind.QUOTE
-            message.isImage() -> WeChatMessageObserveApi.Kind.IMAGE
+            WeChatMessageTypes.isChatImage(message.type) -> WeChatMessageObserveApi.Kind.IMAGE
             message.isVoice() -> WeChatMessageObserveApi.Kind.VOICE
-            message.isVideo() -> WeChatMessageObserveApi.Kind.VIDEO
+            WeChatMessageTypes.isChatVideo(message.type) -> WeChatMessageObserveApi.Kind.VIDEO
             message.isEmoji() -> WeChatMessageObserveApi.Kind.EMOJI
             message.isFile() -> WeChatMessageObserveApi.Kind.FILE
             message.isLink() -> WeChatMessageObserveApi.Kind.LINK
             message.isPat() -> WeChatMessageObserveApi.Kind.PAT
             message.isSystem() -> WeChatMessageObserveApi.Kind.SYSTEM
-            message.isVoip() -> WeChatMessageObserveApi.Kind.VOIP
-            message.type == WeChatMessageTypes.TEXT -> WeChatMessageObserveApi.Kind.TEXT
+            WeChatMessageTypes.isAddMsgVoip(message.type) -> WeChatMessageObserveApi.Kind.VOIP
+            WeChatMessageTypes.isChatText(message.type) -> WeChatMessageObserveApi.Kind.TEXT
             message.type == WeChatMessageTypes.APP -> WeChatMessageObserveApi.Kind.APP
             else -> WeChatMessageObserveApi.Kind.UNKNOWN
         }
@@ -285,7 +285,7 @@ object KeywordNotificationRuntime {
         if (message.isQuote) return true
         val raw = rawContent.trim()
         if (message.isText && isLikelyPlainText(raw)) return true
-        if (message.getType() == 1 && isLikelyPlainText(raw)) return true
+        if (WeChatMessageTypes.isChatText(message.getType()) && isLikelyPlainText(raw)) return true
         return appMsgType(raw) == "57"
     }
 

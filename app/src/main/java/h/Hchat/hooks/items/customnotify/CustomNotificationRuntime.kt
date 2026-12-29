@@ -27,6 +27,7 @@ import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.api.message.WeChatMessageObserveApi
 import h.Hchat.hooks.api.model.WeChatMessage
 import h.Hchat.hooks.api.model.WeChatMessageTypes
+import h.Hchat.hooks.core.DexInstallScheduler
 import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.core.HookRegistry
 import h.Hchat.hooks.items.atallnotify.AtAllNotificationBlockRuntime
@@ -71,7 +72,7 @@ object CustomNotificationRuntime {
     private const val KEYWORD_CHANNEL_PREFIX = "Hchat_keyword_notification_"
     private const val NOTIFICATION_ITEM = "com.tencent.mm.booter.notification.NotificationItem"
     private const val CACHE_PREFS = "Hchat_custom_notification_method_cache"
-    private const val CACHE_NATIVE_BUILDER = "native_notification_builder"
+    private const val CACHE_NATIVE_BUILDER = "native_notification_builder_v2"
     private const val CACHE_NATIVE_PROCESSOR = "native_notification_processor"
     private const val CACHE_NATIVE_CLEANUP = "native_notification_cleanup"
     private const val CACHE_NATIVE_FOREGROUND_PROCESSOR = "native_foreground_processor"
@@ -165,7 +166,11 @@ object CustomNotificationRuntime {
         methodCachePrefs = DexMethodCache.prefs(context.hostContext(), CACHE_PREFS)
         installNativeForegroundFeedbackGuard(context)
         installNativeNotificationCleanupGuard(context)
-        installNativeNotificationPayloadHook(context)
+        if (!installNativeNotificationPayloadHook(context, allowDexSearch = false)) {
+            DexInstallScheduler.schedule("custom_notification.builder", "微信通知详情") {
+                installNativeNotificationPayloadHook(context, allowDexSearch = true)
+            }
+        }
         installNativeNotificationMarker(context)
         for (method in NotificationManager::class.java.declaredMethods) {
             val types = method.parameterTypes ?: continue
@@ -523,20 +528,23 @@ object CustomNotificationRuntime {
         return located
     }
 
-    private fun installNativeNotificationPayloadHook(context: FeatureContext) {
-        val methods = locateNativeNotificationBuilderMethods(context)
+    private fun installNativeNotificationPayloadHook(context: FeatureContext, allowDexSearch: Boolean): Boolean {
+        val methods = locateNativeNotificationBuilderMethods(context, allowDexSearch)
+        if (methods.isEmpty()) return false
         methods.forEach { method ->
+            val readPayload = nativePayloadReader(method) ?: return false
             HookRegistry.get().hook(method, object : MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val notification = param.result as? Notification ?: return
-                    val payload = nativePayloadFromBuilder(method, param.args ?: emptyArray()) ?: return
+                    val payload = readPayload(param.args ?: emptyArray()) ?: return
                     writeNativePayloadExtras(notification, payload)
                 }
             })
         }
+        return true
     }
 
-    private fun locateNativeNotificationBuilderMethods(context: FeatureContext): List<Method> {
+    private fun locateNativeNotificationBuilderMethods(context: FeatureContext, allowDexSearch: Boolean): List<Method> {
         val prefs = methodCachePrefs ?: DexMethodCache.prefs(context.hostContext(), CACHE_PREFS).also {
             methodCachePrefs = it
         }
@@ -552,6 +560,7 @@ object CustomNotificationRuntime {
             return fixed
         }
 
+        if (!allowDexSearch) return emptyList()
         val located = findNativeNotificationBuilderMethods(context)
         if (located.isNotEmpty()) {
             DexMethodCache.saveList(prefs, runtimeKey, CACHE_NATIVE_BUILDER, located)
@@ -583,15 +592,13 @@ object CustomNotificationRuntime {
             }.filter { isNativeNotificationBuilderCandidate(it) }
                 .distinctBy { it.toGenericString() }
         }.getOrElse {
-            HLog.e("$TAG 定位微信原生通知构建方法失败: ${it.message}", it)
+            HLog.e("$TAG 微信 ${WeChatApis.version()?.versionName()} 定位原生通知构建方法失败", it)
             emptyList()
         }
     }
 
     private fun isNativeNotificationBuilderCandidate(method: Method): Boolean {
-        if (method.returnType != Notification::class.java) return false
-        val types = method.parameterTypes
-        return isLegacyNativeNotificationBuilder(types) || isObjectNativeNotificationBuilder(types)
+        return nativePayloadReader(method) != null
     }
 
     private fun isLegacyNativeNotificationBuilder(types: Array<Class<*>>): Boolean {
@@ -607,34 +614,45 @@ object CustomNotificationRuntime {
             types[14] == String::class.java
     }
 
-    private fun isObjectNativeNotificationBuilder(types: Array<Class<*>>): Boolean {
-        if (types.size != 1 || Notification::class.java.isAssignableFrom(types[0])) return false
-        val fields = KavaReflector.declaredFields(types[0])
-        val stringNames = fields.filter { it.type == String::class.java }.map { it.name }.toSet()
-        return fields.any { Notification::class.java.isAssignableFrom(it.type) } &&
-            setOf("e", "f", "g", "o").all { it in stringNames }
-    }
-
-    private fun nativePayloadFromBuilder(method: Method, args: Array<Any?>): NativeNotifyPayload? {
+    private fun nativePayloadReader(method: Method): ((Array<Any?>) -> NativeNotifyPayload?)? {
+        if (method.returnType != Notification::class.java || KavaReflector.isAbstract(method) ||
+            KavaReflector.isStatic(method)) return null
         val types = method.parameterTypes
         if (isLegacyNativeNotificationBuilder(types)) {
-            return NativeNotifyPayload(
-                title = args.getOrNull(4)?.toString().orEmpty(),
-                text = args.getOrNull(5)?.toString().orEmpty(),
-                summary = args.getOrNull(6)?.toString().orEmpty(),
-                talker = args.getOrNull(14)?.toString().orEmpty()
-            )
+            return { args ->
+                NativeNotifyPayload(
+                    title = args.getOrNull(4)?.toString().orEmpty(),
+                    text = args.getOrNull(5)?.toString().orEmpty(),
+                    summary = args.getOrNull(6)?.toString().orEmpty(),
+                    talker = args.getOrNull(14)?.toString().orEmpty()
+                )
+            }
         }
-        if (isObjectNativeNotificationBuilder(types)) {
-            val source = args.firstOrNull() ?: return null
-            return NativeNotifyPayload(
-                title = readStringField(source, "e"),
-                text = readStringField(source, "f"),
-                summary = readStringField(source, "g"),
-                talker = readStringField(source, "o")
-            )
+        val owner = types.singleOrNull() ?: return null
+        val fields = KavaReflector.declaredFields(owner)
+            .filterNot { KavaReflector.isStatic(it) }.associateBy { it.name }
+        if (fields["a"]?.type != Notification::class.java) return null
+        fun stringField(name: String) = fields[name]?.takeIf { it.type == String::class.java }
+        val title = stringField("e") ?: return null
+        val text = stringField("f") ?: return null
+        // 8.0.81 在摘要前新增了原始消息 g，不能把它当可展示的通知内容。
+        val (summary, talker) = when {
+            fields["h"]?.type == Bitmap::class.java -> stringField("g") to stringField("o")
+            fields["i"]?.type == Bitmap::class.java && fields["o"]?.type == PendingIntent::class.java ->
+                stringField("h") to stringField("p")
+            else -> return null
         }
-        return null
+        if (summary == null || talker == null) return null
+        return { args ->
+            args.firstOrNull()?.let { source ->
+                NativeNotifyPayload(
+                    title = readStringField(source, title),
+                    text = readStringField(source, text),
+                    summary = readStringField(source, summary),
+                    talker = readStringField(source, talker)
+                )
+            }
+        }
     }
 
     private fun writeNativePayloadExtras(notification: Notification, payload: NativeNotifyPayload) {
@@ -707,8 +725,8 @@ object CustomNotificationRuntime {
         if (unreadCount > 0) notification.extras.putInt(EXTRA_UNREAD_COUNT, unreadCount)
     }
 
-    private fun readStringField(receiver: Any, name: String): String {
-        return (KavaReflector.readField(receiver, name) as? String)?.trim().orEmpty()
+    private fun readStringField(receiver: Any, field: Field): String {
+        return (KavaReflector.readField(field, receiver) as? String)?.trim().orEmpty()
     }
 
     private fun readFirstStringField(receiver: Any, vararg names: String): String {

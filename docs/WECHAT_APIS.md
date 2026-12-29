@@ -397,6 +397,8 @@ int type = WeChatApis.message().types().TEXT;
 String name = WeChatApis.message().types().nameOf(type);
 ```
 
+`WeChatMessage.isVoip()` 识别聊天通话记录 `50/53/1000052/1000053`。入站 `52` 仅在 AddMsg 阶段按通话处理，列表中的 `52` 为日期行。聊天展示、屏蔽和复读通过 `WeChatMessageTypes` 的聊天分类识别文字 `1/11/21/31/36` 和图片 `3/13/23/33/39`。`getType()` 返回原始值。
+
 类型判断会归一化微信附带高位标志的系统类型，例如 `0x10002710` 与 `0x10002712` 分别按 `10000` 系统消息和 `10002` 撤回提示处理。
 
 ## Contact
