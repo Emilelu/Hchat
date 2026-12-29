@@ -5,6 +5,7 @@ import h.Hchat.dexkit.DexMethodCache
 import h.Hchat.event.Events
 import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.api.model.WeChatMessage
+import h.Hchat.hooks.api.model.WeChatMessageTypes
 import h.Hchat.hooks.api.model.WeChatRecalledMessage
 import h.Hchat.hooks.core.BaseFeature
 import h.Hchat.hooks.core.DexInstallScheduler
@@ -12,13 +13,16 @@ import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.core.HookRegistry
 import h.Hchat.preferences.HchatStorage
 import h.Hchat.utils.KavaReflector
+import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import org.luckypray.dexkit.result.FieldUsingType
 import org.luckypray.dexkit.result.MethodData
+import org.luckypray.dexkit.wrap.DexField
 
 class AntiRecallFeature : BaseFeature() {
     private val handledRecalls = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
@@ -29,6 +33,7 @@ class AntiRecallFeature : BaseFeature() {
     private var methodCachePrefs: android.content.SharedPreferences? = null
     @Volatile private var revokeEntryInstalled = false
     @Volatile private var messageStorageHookInstalled = false
+    @Volatile private var selfRecallStorage: SelfRecallStorage? = null
     @Volatile private var msgProcessingHookInstalled = false
     @Volatile private var legacyCleanupHookInstalled = false
 
@@ -43,6 +48,9 @@ class AntiRecallFeature : BaseFeature() {
     override fun onFeatureInstall(context: FeatureContext) {
         methodCachePrefs = DexMethodCache.prefs(context.hostContext(), "Hchat_anti_recall_method_cache")
         installMessageCache()
+        subscribe(Events.BeforeSwipeQuote::class.java) { event ->
+            repairRetainedQuote(context, event)
+        }
         installSelfRecallUpdateHook(context)
         scheduleDexHooks(context)
         subscribe(Events.DexReady::class.java) {
@@ -60,6 +68,7 @@ class AntiRecallFeature : BaseFeature() {
     private fun installDexHooks(context: FeatureContext): Boolean {
         val revokeEntries = locateRevokeEntries(context)
         installMsgProcessingClearHook(context)
+        if (selfRecallStorage == null) selfRecallStorage = locateSelfRecallStorage(context)
         installLegacySelfRecallMediaCleanupHook(context)
         installMessageStorageRevokeHook(context, revokeEntries)
         if (!revokeEntryInstalled) {
@@ -69,17 +78,18 @@ class AntiRecallFeature : BaseFeature() {
                     HookRegistry.get().intercept(method, "${ID}.revoke_entry") { chain ->
                         val args = chain.args.toTypedArray()
                         val talker = args.getOrNull(0) as? String ?: ""
-                        val svrId = (args.getOrNull(1) as? Number)?.toLong() ?: 0L
+                        val xmlSvrId = (args.getOrNull(1) as? Number)?.toLong() ?: 0L
                         val replaceMsg = args.getOrNull(3) as? String ?: ""
                         val payload = args.getOrNull(2)
                         val recallTime = resolveRecallEventTime(payload)
-                        val payloadInfo = parseRevokePayload(talker, svrId, payload, replaceMsg)
+                        val payloadInfo = parseRevokePayload(talker, xmlSvrId, payload, replaceMsg)
+                        val svrId = xmlSvrId.takeIf { it > 0L } ?: payloadInfo?.originSvrId ?: 0L
                         val recalledInfo = resolveRecalledInfo(talker, svrId, payloadInfo)
                         publishRecallEvent(context, talker, svrId, recalledInfo)
                         if (!isAntiRecallEnabled(context)) {
                             return@intercept chain.proceed()
                         }
-                        val handledKey = recallHandledKey(talker, svrId, recalledInfo)
+                        val handledKey = cacheKey(talker, svrId)
                         if (!isHandled(handledKey)) {
                             if (!handleRecall(context, talker, svrId, recalledInfo, recallTime)) {
                                 return@intercept chain.proceed()
@@ -109,32 +119,16 @@ class AntiRecallFeature : BaseFeature() {
         svrId: Long,
         info: WeChatRecalledMessage?
     ) {
-        if (talker.isBlank()) return
-        val lookupSvrIds = linkedSetOf(
-            info?.originSvrId ?: 0L,
-            info?.newMsgId ?: 0L,
-            svrId
-        ).filterTo(linkedSetOf()) { it > 0L }
-        val sourceMessage = info?.message?.takeIf {
-            it.talker == talker &&
-                !it.isRecalled() &&
-                it.msgSvrId > 0L &&
-                it.msgSvrId in lookupSvrIds
-        }
-        sourceMessage?.msgSvrId?.takeIf { it > 0L }?.let(lookupSvrIds::add)
-        if ((sourceMessage?.msgId ?: 0L) <= 0L && lookupSvrIds.isEmpty()) return
-        val eventId = sourceMessage?.msgSvrId?.takeIf { it > 0L }
-            ?: lookupSvrIds.firstOrNull()
-            ?: sourceMessage?.msgId
-            ?: return
-        val key = "$talker:$eventId"
+        if (talker.isBlank() || svrId <= 0L) return
+        val sourceMessage = info?.message?.takeIf { it.talker == talker && it.msgSvrId == svrId && !it.isSystem() }
+        val key = cacheKey(talker, svrId)
         if (!publishedRecallEvents.add(key)) return
         context.eventBus().post(
             Events.MessageRecalled(
                 talker = talker,
                 sourceMsgId = sourceMessage?.msgId ?: 0L,
                 sourceMsgSvrId = sourceMessage?.msgSvrId ?: 0L,
-                lookupSvrIds = lookupSvrIds
+                lookupSvrIds = setOf(svrId)
             )
         )
         if (publishedRecallEvents.size > MAX_CACHED_MESSAGES) {
@@ -151,25 +145,15 @@ class AntiRecallFeature : BaseFeature() {
         context: FeatureContext,
         talker: String,
         svrId: Long,
-        payloadInfo: WeChatRecalledMessage?,
+        recalledInfo: WeChatRecalledMessage?,
         recallTime: Long
     ): Boolean {
-        val recalledInfo = resolveRecalledInfo(talker, svrId, payloadInfo)
-        val payloadSelfRecall = isSelfRecall(payloadInfo)
-        val resolvedSelfRecall = isSelfRecall(recalledInfo)
-        val selfRecall = payloadSelfRecall || resolvedSelfRecall
-        if (selfRecall && !keepSelfRecallEnabled(context)) {
-            return false
-        }
+        val selfRecall = isSelfRecall(recalledInfo)
+        if (selfRecall && !keepSelfRecallEnabled(context)) return false
         if (selfRecall) markSelfRecallMessage(recalledInfo)
-        if (selfRecall) {
-            if (showNoticeEnabled(context)) {
-                insertLocalNotice(context, talker, svrId, recalledInfo, recallTime, true)
-            }
-            return true
+        if (showNoticeEnabled(context)) {
+            insertLocalNotice(context, talker, svrId, recalledInfo, recallTime, selfRecall)
         }
-        if (!showNoticeEnabled(context)) return true
-        insertLocalNotice(context, talker, svrId, recalledInfo, recallTime, selfRecall)
         return true
     }
 
@@ -200,8 +184,12 @@ class AntiRecallFeature : BaseFeature() {
     }
 
     private fun rememberMessage(message: WeChatMessage?) {
-        if (message == null || message.talker.isBlank() || message.msgSvrId <= 0L || message.isRecalled()) return
-        messageCache[cacheKey(message.talker, message.msgSvrId)] = message
+        if (message == null || message.talker.isBlank() || message.msgSvrId <= 0L) return
+        if (message.isSystem() || message.createTime <= 0L) return
+        // 协议通知只有秒级时间，优先保留已落库的毫秒时间和本地 ID。
+        messageCache.compute(cacheKey(message.talker, message.msgSvrId)) { _, previous ->
+            if (previous != null && previous.msgId > 0L && message.msgId <= 0L) previous else message
+        }
         if (messageCache.size > MAX_CACHED_MESSAGES) {
             messageCache.keys.take((messageCache.size - MAX_CACHED_MESSAGES).coerceAtLeast(0)).forEach { messageCache.remove(it) }
         }
@@ -209,8 +197,9 @@ class AntiRecallFeature : BaseFeature() {
 
     private fun installMessageStorageRevokeHook(context: FeatureContext, revokeEntries: List<RevokeEntry>) {
         if (messageStorageHookInstalled) return
-        val methods = locateMessageStorageUpdateMethods(context, revokeEntries)
-        var installed = false
+        val methods = (locateMessageStorageUpdateMethods(context, revokeEntries) +
+            listOfNotNull(selfRecallStorage?.update)).distinct()
+        var installed = methods.isNotEmpty()
         methods.forEach { method ->
             try {
                 HookRegistry.get().intercept(method, "${ID}.message_storage_revoke") { chain ->
@@ -222,21 +211,60 @@ class AntiRecallFeature : BaseFeature() {
                     val msg = chain.args.getOrNull(1)
                         ?: return@intercept chain.proceed()
                     val type = messageObjectType(msg)
+                    val storage = selfRecallStorage
+                    if (storage != null && method == storage.update && storage.isMarked(msg) &&
+                        msgId > 0L && messageObjectMsgId(msg) == msgId
+                    ) {
+                        // 构造请求时原消息类型还未改变，回包时微信已把 isSend 改为 0。
+                        val caller = Throwable().stackTrace.firstOrNull { it.className == storage.callback.declaringClass.name }
+                        val request = caller?.methodName == "<init>" && messageObjectIsSend(msg)
+                        val reply = caller?.methodName == storage.callback.name && isWechatRecallType(type)
+                        if (request || reply) {
+                            storage.clearMark(msg)
+                            if (reply) markSelfRecallMsgId(msgId)
+                            return@intercept blockedReturnValue(method)
+                        }
+                    }
                     if (!isWechatRecallType(type)) return@intercept chain.proceed()
                     val outgoing = selfRecallMsgIds.contains(msgId) || messageObjectIsSend(msg)
                     if (!outgoing) return@intercept chain.proceed()
                     markSelfRecallMsgId(msgId)
                     blockedReturnValue(method)
                 }
-                installed = true
             } catch (e: Throwable) {
-                logError("自己撤回消息存储Hook安装失败", e)
+                installed = false
+                logError("自己撤回消息存储Hook安装失败 $method", e)
             }
         }
-        messageStorageHookInstalled = installed
+        messageStorageHookInstalled = installed && selfRecallStorage != null
         if (methods.isEmpty()) {
             logError("自己撤回消息存储Hook未找到", null)
         }
+    }
+
+    private fun repairRetainedQuote(context: FeatureContext, event: Events.BeforeSwipeQuote) {
+        val storage = selfRecallStorage ?: return
+        val row = event.message?.takeIf { storage.update.parameterTypes[1].isInstance(it) }
+        if (row != null && !storage.isMarked(row)) return
+        if (!isAntiRecallEnabled(context) || !keepSelfRecallEnabled(context)) return
+        val expectedSvrId = row?.let { retainedMessageSvrId(it, event) ?: return }
+        // 引用栏和发送时都会重新读库，写回时使用刚读取并核对过身份的原生消息。
+        val db = WeChatApis.database() ?: return
+        val current = db.nativeMessageById(event.talker, event.msgId) ?: return
+        val svrId = retainedMessageSvrId(current, event) ?: return
+        if (expectedSvrId != null && expectedSvrId != svrId) return
+        if (storage.isMarked(current)) {
+            val owner = db.storageObjectForMethod(storage.update) ?: return
+            if (!storage.repair(owner, current, event.msgId)) return
+        }
+        if (row != null && row !== current) storage.clearMark(row)
+    }
+
+    private fun retainedMessageSvrId(msg: Any, event: Events.BeforeSwipeQuote): Long? {
+        val type = messageObjectType(msg)
+        if (type <= 0 || WeChatMessageTypes.isSystem(type) || !messageObjectIsSend(msg)) return null
+        if (messageObjectMsgId(msg) != event.msgId || KavaReflector.readField(msg, "field_talker") != event.talker) return null
+        return (KavaReflector.readField(msg, "field_msgSvrId") as? Long)?.takeIf { it > 0L }
     }
 
     private fun installMsgProcessingClearHook(context: FeatureContext) {
@@ -264,7 +292,7 @@ class AntiRecallFeature : BaseFeature() {
 
     private fun installLegacySelfRecallMediaCleanupHook(context: FeatureContext) {
         if (legacyCleanupHookInstalled) return
-        val methods = locateLegacySelfRecallMediaCleanupMethods(context)
+        val methods = selfRecallStorage?.legacyCleanup ?: locateLegacySelfRecallMediaCleanupMethods(context)
         var installed = false
         methods.forEach { method ->
             try {
@@ -295,7 +323,8 @@ class AntiRecallFeature : BaseFeature() {
             ?.let { return it }
         val result = LinkedHashSet<Method>()
         for (entry in revokeEntries) {
-            val data = entry.data ?: continue
+            val data = entry.data ?: runCatching { context.dexKitBridge().getMethodData(entry.method) }.getOrNull()
+                ?: continue
             val invokes = runCatching { data.invokes }.getOrDefault(emptyList())
             for (invoke in invokes) {
                 val method = runCatching { invoke.getMethodInstance(context.hostClassLoader()) }.getOrNull()
@@ -303,29 +332,13 @@ class AntiRecallFeature : BaseFeature() {
                 if (isMessageStorageUpdateMethod(method)) result.add(method)
             }
         }
-        val methods = if (result.isNotEmpty()) {
-            result.toList()
-        } else {
-            locateLegacyMessageStorageUpdateMethod(context, revokeEntries.map { it.method })
-        }
+        val methods = result.toList()
         saveCachedMethods(context, "message_storage_update", methods)
         return methods
     }
 
-    private fun locateLegacyMessageStorageUpdateMethod(context: FeatureContext, revokeMethods: List<Method>): List<Method> {
-        val loader = revokeMethods.firstOrNull()?.declaringClass?.classLoader ?: context.hostClassLoader()
-        val storageClass = runCatching { loader.loadClass("com.tencent.mm.storage.m9") }.getOrNull()
-            ?: return emptyList()
-        val msgClass = runCatching { loader.loadClass("com.tencent.mm.storage.k9") }.getOrNull()
-            ?: return emptyList()
-        return KavaReflector.declaredMethods(storageClass).filter { method ->
-            method.parameterTypes.size == 2 &&
-                method.parameterTypes[0] == java.lang.Long.TYPE &&
-                method.parameterTypes[1] == msgClass
-        }
-    }
-
     private fun isMessageStorageUpdateMethod(method: Method): Boolean {
+        if (KavaReflector.isAbstract(method) || KavaReflector.isStatic(method)) return false
         val types = method.parameterTypes
         if (types.size != 2 && types.size != 3) return false
         if (types[0] != java.lang.Long.TYPE) return false
@@ -473,7 +486,7 @@ class AntiRecallFeature : BaseFeature() {
                 if (original.reserved.isNotBlank()) values.put("reserved", original.reserved)
                 if (original.translatedContent.isNotBlank()) values.put("transContent", original.translatedContent)
                 if (original.msgSource.isNotBlank()) values.put("msgSource", original.msgSource)
-                if (original.flag != 0) values.put("flag", original.flag)
+                values.put("flag", original.flag)
             }
             if (content.contains("撤回") || content.contains("revokemsg", ignoreCase = true)) {
                 val originalContent = original?.content.orEmpty()
@@ -566,12 +579,7 @@ class AntiRecallFeature : BaseFeature() {
             return
         }
         localMessages.ensureReady()
-        val targetCreateTime = resolveRecalledCreateTime(svrId, recalledInfo)
-        val notice = if (selfRecall) {
-            AntiRecallSettings.SELF_NOTICE_TEXT
-        } else {
-            noticeText(context, talker, recalledInfo, targetCreateTime, recallTime)
-        }
+        val targetCreateTime = normalizeMillis(recalledInfo?.message?.createTime ?: 0L)
         if (targetCreateTime <= 0L) {
             h.Hchat.utils.HLog.e(
                 "$TAG 插入提示失败: 未定位原消息时间 talker=$talker id=$svrId " +
@@ -579,7 +587,19 @@ class AntiRecallFeature : BaseFeature() {
             )
             return
         }
-        val result = localMessages.insertSystemMessageAt(talker, notice, targetCreateTime + 1L)
+        val notice = if (selfRecall) {
+            AntiRecallSettings.SELF_NOTICE_TEXT
+        } else {
+            noticeText(context, talker, recalledInfo, targetCreateTime, recallTime)
+        }
+        // 下一毫秒已有消息时，与原消息同毫秒，按本地 msgId 排到原消息之后。
+        val next = WeChatApis.messageStore()?.getMessagesAfter(talker, targetCreateTime, 1)?.firstOrNull()
+        val insertTime = if (next?.talker == talker && next.createTime == targetCreateTime + 1L) {
+            targetCreateTime
+        } else {
+            targetCreateTime + 1L
+        }
+        val result = localMessages.insertSystemMessageAt(talker, notice, insertTime)
         if (result <= 0L) {
             h.Hchat.utils.HLog.e("$TAG 插入提示失败: talker=$talker newmsgid=$svrId")
         }
@@ -590,55 +610,18 @@ class AntiRecallFeature : BaseFeature() {
         svrId: Long,
         payloadInfo: WeChatRecalledMessage?
     ): WeChatRecalledMessage? {
-        var merged = payloadInfo
-        val message = resolveRecalledMessage(talker, svrId, payloadInfo)
-        if (message != null) {
-            val fromMessage = WeChatRecalledMessage.fromMessage(message)
-            merged = merged?.merge(fromMessage) ?: fromMessage
+        if (talker.isBlank() || svrId <= 0L) return payloadInfo
+        // 六参数入口传入 revokemsg.newmsgid，按目标会话和原消息服务端 ID 查找。
+        val stored = WeChatApis.messageStore()?.getMessageBySvrId(talker, svrId)?.takeIf {
+            it.talker == talker && it.msgSvrId == svrId && it.createTime > 0L && !it.isSystem()
         }
-        return merged
-    }
-
-    private fun resolveRecalledMessage(
-        talker: String,
-        svrId: Long,
-        payloadInfo: WeChatRecalledMessage?
-    ): WeChatMessage? {
-        for (id in recallLookupIds(svrId, payloadInfo)) {
-            messageCache[cacheKey(talker, id)]?.let { return it }
-            val message = WeChatApis.messageStore()?.getMessageById(id)
-                ?: WeChatApis.messageStore()?.getMessageBySvrId(talker, id)
-                ?: WeChatApis.messageStore()?.getMessageBySvrId(id)
-            if (message != null) {
-                rememberMessage(message)
-                return message
-            }
-        }
-        return null
-    }
-
-    private fun resolveRecalledCreateTime(svrId: Long, info: WeChatRecalledMessage?): Long {
-        for (id in recallLookupIds(svrId, info)) {
-            val byLocalId = normalizeMillis(WeChatApis.messageStore()?.getMessageById(id)?.createTime ?: 0L)
-            if (byLocalId > 0L) return byLocalId
-        }
-        val newMsgCreateTime = normalizeMillis(WeChatApis.messageStore()?.getCreateTimeBySvrId(info?.newMsgId ?: 0L) ?: 0L)
-        if (newMsgCreateTime > 0L) return newMsgCreateTime
-        val createTime = normalizeMillis(info?.bestCreateTime() ?: 0L)
-        if (createTime > 0L) return createTime
-        return normalizeMillis(WeChatApis.messageStore()?.getCreateTimeBySvrId(svrId) ?: 0L)
+        val message = stored ?: messageCache[cacheKey(talker, svrId)] ?: return payloadInfo
+        val source = WeChatRecalledMessage.fromMessage(message)
+        return payloadInfo?.merge(source) ?: source
     }
 
     private fun normalizeMillis(createTime: Long): Long {
         return if (createTime > 0L && createTime < 10_000_000_000L) createTime * 1000L else createTime
-    }
-
-    private fun recallLookupIds(svrId: Long, payloadInfo: WeChatRecalledMessage?): List<Long> {
-        return linkedSetOf(
-            payloadInfo?.originSvrId ?: 0L,
-            svrId,
-            payloadInfo?.newMsgId ?: 0L
-        ).filter { it > 0L }
     }
 
     private fun noticeText(
@@ -798,17 +781,6 @@ class AntiRecallFeature : BaseFeature() {
         return values.firstOrNull { !it.isNullOrBlank() }.orEmpty()
     }
 
-    private fun recallHandledKey(talker: String, svrId: Long, payloadInfo: WeChatRecalledMessage?): String {
-        val id = if (isSelfRecall(payloadInfo)) {
-            svrId
-        } else {
-            payloadInfo?.originSvrId?.takeIf { it > 0L }
-                ?: payloadInfo?.newMsgId?.takeIf { it > 0L }
-                ?: svrId
-        }
-        return "$talker:$id"
-    }
-
     private fun isHandled(key: String): Boolean {
         if (key.isBlank()) return false
         return handledRecalls.contains(key)
@@ -839,12 +811,11 @@ class AntiRecallFeature : BaseFeature() {
             else -> revokeNameFromText(replaceMsg)
         }
         val to = decodeStringField(addMsg, "f")
-        val originFromXml = xmlLong(commandContent, "msgid")
-        val newMsgId = (KavaReflector.readField(addMsg, "r") as? Number)?.toLong()
-            ?: xmlLong(commandContent, "newmsgid")
-            ?: 0L
+        // AddMsg.r 属于撤回指令，原消息 ID 来自指令内部的 XML。
+        val newMsgId = xmlLong(commandContent, "newmsgid")?.takeIf { it > 0L } ?: 0L
+        val resolvedOrigin = originSvrId.takeIf { it > 0L } ?: newMsgId.takeIf { it > 0L }
+            ?: xmlLong(commandContent, "msgid")?.takeIf { it > 0L } ?: 0L
         val flag = payloadFlag(payload)
-        val resolvedOrigin = originFromXml ?: originSvrId
         if (from.isBlank() && to.isBlank() && resolvedOrigin <= 0L && newMsgId <= 0L) {
             return null
         }
@@ -1029,31 +1000,82 @@ class AntiRecallFeature : BaseFeature() {
         }
     }
 
+    private fun locateSelfRecallStorage(context: FeatureContext): SelfRecallStorage? {
+        val prefs = methodCachePrefs ?: return null
+        val key = methodCacheKey(context)
+        val loader = context.hostClassLoader()
+        val cached = DexMethodCache.loadList(prefs, key, loader, "self_recall_storage")
+        if (cached.size >= 3 && cached[0].name == "onGYNetEnd" && isMessageStorageUpdateMethod(cached[1]) &&
+            cached.drop(3).all(::isLegacySelfRecallMediaCleanupMethod)
+        ) {
+            val field = prefs.getString("self_recall_mark", null)?.let {
+                runCatching { DexField(it).getFieldInstance(loader) }.getOrNull()
+            }
+            if (field != null && field.type == Integer.TYPE && field.name != "field_flag" && !KavaReflector.isStatic(field) &&
+                field.declaringClass.isAssignableFrom(cached[1].parameterTypes[1]) &&
+                isMarkSetter(cached[2], field)
+            ) return SelfRecallStorage(cached[0], cached[1], cached[2], field, cached.drop(3))
+        }
+        return runCatching {
+            val bridge = context.dexKitBridge()
+            val callback = findSelfRecallCallback(context)
+            val invoked = selfRecallInvokes(context, callback)
+            val update = invoked.single(::isMessageStorageUpdateMethod)
+            val base = requireNotNull(KavaReflector.findFieldRecursive(update.parameterTypes[1], "field_isSend"))
+                .declaringClass
+            // 撤回失败时微信读取 lvbuffer 中的状态字，清除 0x4，再通过对应的 setter 写回。
+            val mark = callback.usingFields.map { it.field }.distinctBy { it.descriptor }.single {
+                it.typeName == "int" && it.declaredClassName == base.name
+            }
+            val field = mark.getFieldInstance(loader)
+            require(!KavaReflector.isStatic(field) && field.name != "field_flag")
+            val setter = invoked.single { method ->
+                isMarkSetter(method, field) && bridge.getMethodData(method)?.usingFields.orEmpty().any {
+                    it.usingType == FieldUsingType.Write && it.field.descriptor == mark.descriptor
+                }
+            }
+            val method = callback.getMethodInstance(loader)
+            prefs.edit().putString("self_recall_mark", mark.descriptor).apply()
+            val legacyCleanup = invoked.filter(::isLegacySelfRecallMediaCleanupMethod)
+            DexMethodCache.saveList(prefs, key, "self_recall_storage", listOf(method, update, setter) + legacyCleanup)
+            SelfRecallStorage(method, update, setter, field, legacyCleanup)
+        }.getOrElse {
+            logError("定位自己撤回标记失败 WeChat=${WeChatApis.version()?.versionName()} NetSceneRevokeMsg.onGYNetEnd", it)
+            null
+        }
+    }
+
+    private fun findSelfRecallCallback(context: FeatureContext): MethodData {
+        return context.dexKitBridge().findMethod(org.luckypray.dexkit.query.FindMethod().apply {
+            matcher(org.luckypray.dexkit.query.matchers.MethodMatcher().apply {
+                usingStrings(listOf(
+                    "MicroMsg.NetSceneRevokeMsg",
+                    "[oneliang][doSceneEnd.revokeMsg]",
+                    "cannot find the msg:%d after revoke."
+                ))
+            })
+        }).single { it.methodName == "onGYNetEnd" }
+    }
+
+    private fun selfRecallInvokes(context: FeatureContext, callback: MethodData): List<Method> {
+        return callback.invokes.mapNotNull { data ->
+            runCatching { data.getMethodInstance(context.hostClassLoader()) }.getOrNull()
+        }.distinct()
+    }
+
+    private fun isMarkSetter(method: Method, field: Field): Boolean {
+        return method.declaringClass == field.declaringClass && !KavaReflector.isStatic(method) &&
+            method.returnType == Void.TYPE && method.parameterTypes.contentEquals(arrayOf(Integer.TYPE))
+    }
+
     private fun locateLegacySelfRecallMediaCleanupMethods(context: FeatureContext): List<Method> {
         loadCachedMethods(context, "legacy_self_recall_media_cleanup")
             .filter { isLegacySelfRecallMediaCleanupMethod(it) }
             .takeIf { it.isNotEmpty() }
             ?.let { return it }
         return runCatching {
-            val methods = context.dexKitBridge().findMethod(
-                org.luckypray.dexkit.query.FindMethod().apply {
-                    matcher(org.luckypray.dexkit.query.matchers.MethodMatcher().apply {
-                        usingStrings(
-                            listOf(
-                                "MicroMsg.NetSceneRevokeMsg",
-                                "[oneliang][doSceneEnd.revokeMsg]",
-                                "cannot find the msg:%d after revoke."
-                            )
-                        )
-                    })
-                }
-            ).flatMap { data ->
-                data.invokes.mapNotNull { invoke ->
-                    runCatching { invoke.getMethodInstance(context.hostClassLoader()) }.getOrNull()
-                }
-            }.filter { method ->
-                isLegacySelfRecallMediaCleanupMethod(method)
-            }.distinctBy { it.toGenericString() }
+            val methods = selfRecallInvokes(context, findSelfRecallCallback(context))
+                .filter(::isLegacySelfRecallMediaCleanupMethod)
             saveCachedMethods(context, "legacy_self_recall_media_cleanup", methods)
             methods
         }.getOrElse {
@@ -1152,12 +1174,49 @@ class AntiRecallFeature : BaseFeature() {
     companion object {
         const val ID = "anti_recall"
         private const val TAG = "[Hchat:AntiRecall]"
+        private const val REVOKED_BIT = 0x4
         private const val MAX_CACHED_MESSAGES = 1000
         private const val SELF_REVOKE_SENDER = "你"
         private const val RECALLED_MESSAGE_TYPE = 268445456
         private const val SELF_RECALLED_MESSAGE_TYPE = 268445458
         private const val MEDIA_RECALLED_MESSAGE_TYPE = 285222674
         private val NEVER_RESTORE_COLUMNS = setOf("rowid")
+    }
+
+    private class SelfRecallStorage(
+        val callback: Method,
+        val update: Method,
+        private val setter: Method,
+        private val mark: Field,
+        val legacyCleanup: List<Method>
+    ) {
+        fun isMarked(msg: Any): Boolean {
+            val bits = KavaReflector.readField(mark, msg) as? Int ?: return false
+            return bits and REVOKED_BIT != 0
+        }
+
+        fun clearMark(msg: Any): Int? {
+            val bits = KavaReflector.readField(mark, msg) as? Int ?: return null
+            if (bits and REVOKED_BIT == 0) return null
+            if (!KavaReflector.invokeSuccessfully(setter, msg, bits and REVOKED_BIT.inv())) return null
+            return bits
+        }
+
+        fun repair(owner: Any, msg: Any, msgId: Long): Boolean {
+            val bits = clearMark(msg) ?: return false
+            val saved = runCatching {
+                val result = if (update.parameterCount == 3) {
+                    KavaReflector.invokeOrThrow(update, owner, msgId, msg, true)
+                } else {
+                    KavaReflector.invokeOrThrow(update, owner, msgId, msg)
+                }
+                update.returnType == Void.TYPE || result == true || (result is Int && result > 0)
+            }.onFailure {
+                h.Hchat.utils.HLog.e("$TAG 修复引用撤回标记失败 WeChat=${WeChatApis.version()?.versionName()} method=$update", it)
+            }.getOrDefault(false)
+            if (!saved) KavaReflector.invokeSuccessfully(setter, msg, bits)
+            return saved
+        }
     }
 
     private data class RevokeEntry(
