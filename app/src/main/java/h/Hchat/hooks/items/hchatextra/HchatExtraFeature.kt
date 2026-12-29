@@ -140,7 +140,7 @@ private class HchatExtraHooker(
     }
 
     private data class MessageDetailsBindState(
-        val holder: Any?,
+        var holder: Any?,
         val root: View? = null,
         var message: Any? = null
     )
@@ -575,7 +575,10 @@ private class HchatExtraHooker(
                         val stack = messageDetailsBindStates.get()
                         val state = stack?.pollLast() ?: MessageDetailsBindState(null)
                         val outer = stack?.lastOrNull { state.root != null && it.root === state.root }
-                        if (outer != null && state.message != null) outer.message = state.message
+                        if (outer != null) {
+                            if (state.message != null) outer.message = state.message
+                            if (state.holder != null) outer.holder = state.holder
+                        }
                         if (stack?.isEmpty() == true) messageDetailsBindStates.remove()
                         if (outer != null || !messageDetailsConfig.enabled || param.hasThrowable()) return
                         runCatching {
@@ -2187,21 +2190,12 @@ private class HchatExtraHooker(
 
     private fun adapterItem(adapter: Any, position: Int): Any? {
         if (position < 0) return null
-        itemMethodCache[adapter.javaClass]?.let { return KavaReflector.invoke(it, adapter, position) }
-        var current: Class<*>? = adapter.javaClass
-        while (current != null && current != Any::class.java) {
-            val method = KavaReflector.declaredMethods(current).firstOrNull {
-                it.parameterTypes.size == 1 &&
-                    (it.parameterTypes[0] == Integer.TYPE || it.parameterTypes[0] == Int::class.java) &&
-                    (it.name == "J0" || it.name == "getItem" || it.name == "get")
-            }
-            if (method != null) {
-                itemMethodCache[adapter.javaClass] = method
-                KavaReflector.invoke(method, adapter, position)?.let { return it }
-            }
-            current = current.superclass
-        }
-        return adapterListItem(adapter, position)
+        // 8.0.49 至 8.0.81 都提供 getItem(int)。8.0.77 的 J0(int) 会修改时间状态并返回 void。
+        val method = itemMethodCache[adapter.javaClass] ?: KavaReflector.findMethod(
+            adapter.javaClass, "getItem", Integer.TYPE
+        )?.takeIf { !it.returnType.isPrimitive && !Modifier.isStatic(it.modifiers) }
+            ?.also { itemMethodCache[adapter.javaClass] = it }
+        return KavaReflector.invoke(method, adapter, position) ?: adapterListItem(adapter, position)
     }
 
     private fun adapterListItem(adapter: Any, position: Int): Any? {
@@ -3124,7 +3118,17 @@ private class HchatExtraHooker(
             val layoutView = directChildOf(labelParent, content) ?: return@let
             return BottomDetailsAnchor(labelParent, layoutView, content)
         }
-        return null
+        // 各类气泡共用此布局。首次测量前按 timeTV 的相对位置取正文，跳过同级选择框和遮罩。
+        if (labelParent !is RelativeLayout || label.id == View.NO_ID) return null
+        var branch: ViewGroup? = null
+        for (index in 0 until labelParent.childCount) {
+            val child = labelParent.getChildAt(index) as? ViewGroup ?: continue
+            val params = child.layoutParams as? RelativeLayout.LayoutParams ?: continue
+            if (child.visibility != View.VISIBLE || params.getRule(RelativeLayout.BELOW) != label.id) continue
+            if (branch != null) return null
+            branch = child
+        }
+        return branch?.let { BottomDetailsAnchor(labelParent, it, it) }
     }
 
     private fun holderMainContentView(holder: Any, parent: ViewGroup): View? {
