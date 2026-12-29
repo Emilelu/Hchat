@@ -537,7 +537,10 @@ public class RedPacketHooker {
     // ==================== 静默模式 ====================
 
     private void findNetworkQueue() {
-        networkDispatcher.hookNetworkQueue(dexFinder.netQueueClass, dexFinder.netQueueCandidateClasses);
+        networkDispatcher.hookNetworkQueue(
+                dexFinder.netQueueClass,
+                dexFinder.netQueueCandidateClasses,
+                dexFinder.mmKernelClass);
     }
 
     // ==================== AddMsg 预监听 ====================
