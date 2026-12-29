@@ -234,6 +234,7 @@ public class DexFinder {
     public Method nativeMessageByIdMethod;
     public volatile Method conversationStorageGetter;
     public Method conversationDeleteMethod;
+    public Method conversationStorageGetterMethod;
     public Method messageClearByTalkerMethod;
     public Method messageClearBatchMethod;
     // 微信原生消息免打扰
@@ -326,6 +327,12 @@ public class DexFinder {
                 resolveContactLabelNetworkApi();
                 refreshed = true;
             }
+            if (conversationDeleteMethod != null
+                    && !isConversationStorageGetterMethod(
+                            conversationStorageGetterMethod, conversationDeleteMethod)) {
+                resolveConversationStorageGetterApi();
+                refreshed = true;
+            }
             resolveSendXmlApi();
             if (refreshed) saveCache();
             logDetail("resolveAll 已完成，跳过重复解析");
@@ -356,6 +363,12 @@ public class DexFinder {
                     || modifyContactLabelListCtor == null
                     || modifyContactLabelItemClass == null) {
                 resolveContactLabelNetworkApi();
+                refreshed = true;
+            }
+            if (conversationDeleteMethod != null
+                    && !isConversationStorageGetterMethod(
+                            conversationStorageGetterMethod, conversationDeleteMethod)) {
+                resolveConversationStorageGetterApi();
                 refreshed = true;
             }
             resolveSendXmlApi();
@@ -3068,32 +3081,130 @@ public class DexFinder {
     public void resolveConversationDeleteApi() {
         if (ensureSnapshotLoaded()) return;
         try {
-            if (isConversationDeleteMethod(conversationDeleteMethod)) return;
-            conversationDeleteMethod = null;
+            if (!isConversationDeleteMethod(conversationDeleteMethod)) {
+                conversationDeleteMethod = null;
 
-            List<Method> candidates = new ArrayList<>();
-            FindMethod find = new FindMethod();
-            MethodMatcher matcher = new MethodMatcher();
-            matcher.usingEqStrings("delChatContact username:%s  stack:%s");
-            find.matcher(matcher);
-            for (MethodData methodData : dexKit.findMethod(find)) {
-                try {
-                    Method method = methodData.getMethodInstance(classLoader);
-                    if (!isConversationDeleteMethod(method) || candidates.contains(method)) continue;
-                    KavaReflector.accessible(method);
-                    candidates.add(method);
-                } catch (Throwable ignored) {}
+                List<Method> candidates = new ArrayList<>();
+                FindMethod find = new FindMethod();
+                MethodMatcher matcher = new MethodMatcher();
+                matcher.usingEqStrings("delChatContact username:%s  stack:%s");
+                find.matcher(matcher);
+                for (MethodData methodData : dexKit.findMethod(find)) {
+                    try {
+                        Method method = methodData.getMethodInstance(classLoader);
+                        if (!isConversationDeleteMethod(method) || candidates.contains(method)) continue;
+                        KavaReflector.accessible(method);
+                        candidates.add(method);
+                    } catch (Throwable ignored) {}
+                }
+                if (candidates.size() == 1) {
+                    conversationDeleteMethod = candidates.get(0);
+                    logDetail("原生会话删除API: " + methodName(conversationDeleteMethod));
+                } else {
+                    h.Hchat.utils.HLog.e(TAG + " 原生会话删除API定位失败: candidates="
+                            + candidates.size() + " key=" + shortKey(runtimeCacheKey));
+                }
             }
-            if (candidates.size() == 1) {
-                conversationDeleteMethod = candidates.get(0);
-                logDetail("原生会话删除API: " + methodName(conversationDeleteMethod));
-            } else {
-                h.Hchat.utils.HLog.e(TAG + " 原生会话删除API定位失败: candidates="
-                        + candidates.size() + " key=" + shortKey(runtimeCacheKey));
+            if (isConversationDeleteMethod(conversationDeleteMethod)) {
+                resolveConversationStorageGetterApi();
             }
         } catch (Throwable e) {
             h.Hchat.utils.HLog.e(TAG + " resolveConversationDeleteApi 失败: " + e.getMessage(), e);
         }
+    }
+
+    public void resolveConversationStorageGetterApi() {
+        ensureSnapshotLoaded();
+        try {
+            if (!isConversationDeleteMethod(conversationDeleteMethod)) return;
+            if (isConversationStorageGetterMethod(
+                    conversationStorageGetterMethod, conversationDeleteMethod)) {
+                return;
+            }
+            conversationStorageGetterMethod = null;
+
+            Class<?> storageClass = conversationDeleteMethod.getDeclaringClass();
+            if (storageClass == null) return;
+
+            Method contactGetter = contactStorageGetterMethod;
+            if (contactGetter != null && contactGetter.getDeclaringClass() != null) {
+                List<Method> reflected = new ArrayList<>();
+                for (Method candidate : KavaReflector.declaredMethods(contactGetter.getDeclaringClass())) {
+                    if (!isConversationStorageGetterMethod(candidate, conversationDeleteMethod)
+                            || reflected.contains(candidate)) {
+                        continue;
+                    }
+                    KavaReflector.accessible(candidate);
+                    reflected.add(candidate);
+                }
+                if (reflected.size() == 1) {
+                    conversationStorageGetterMethod = reflected.get(0);
+                    logDetail("原生会话存储获取API: " + methodName(conversationStorageGetterMethod));
+                    return;
+                }
+            }
+
+            if (dexKit == null) return;
+            List<Method> candidates = new ArrayList<>();
+            FindMethod find = new FindMethod();
+            MethodMatcher matcher = new MethodMatcher();
+            matcher.paramCount(0);
+            matcher.returnType(storageClass.getName());
+            find.matcher(matcher);
+            for (MethodData methodData : dexKit.findMethod(find)) {
+                try {
+                    Method method = methodData.getMethodInstance(classLoader);
+                    if (!isConversationStorageGetterMethod(method, conversationDeleteMethod)
+                            || candidates.contains(method)) {
+                        continue;
+                    }
+                    KavaReflector.accessible(method);
+                    candidates.add(method);
+                } catch (Throwable ignored) {}
+            }
+            Method chosen = null;
+            if (candidates.size() == 1) {
+                chosen = candidates.get(0);
+            } else if (candidates.size() > 1) {
+                List<Method> foundation = new ArrayList<>();
+                for (Method candidate : candidates) {
+                    Class<?> owner = candidate.getDeclaringClass();
+                    if (owner != null
+                            && owner.getName().startsWith("com.tencent.mm.plugin.messenger.foundation.")) {
+                        foundation.add(candidate);
+                    }
+                }
+                if (foundation.size() == 1) {
+                    chosen = foundation.get(0);
+                }
+            }
+            if (chosen != null) {
+                conversationStorageGetterMethod = chosen;
+                logDetail("原生会话存储获取API: " + methodName(conversationStorageGetterMethod));
+            } else {
+                h.Hchat.utils.HLog.e(TAG + " 原生会话存储获取API定位失败: candidates="
+                        + candidates.size() + " key=" + shortKey(runtimeCacheKey));
+            }
+        } catch (Throwable e) {
+            h.Hchat.utils.HLog.e(TAG + " resolveConversationStorageGetterApi 失败: " + e.getMessage(), e);
+        }
+    }
+
+    private boolean isConversationStorageGetterMethod(Method getter, Method deleteMethod) {
+        if (getter == null
+                || deleteMethod == null
+                || KavaReflector.isStatic(getter)
+                || getter.isSynthetic()
+                || getter.isBridge()
+                || getter.getParameterTypes().length != 0) {
+            return false;
+        }
+        Class<?> storageClass = deleteMethod.getDeclaringClass();
+        Class<?> owner = getter.getDeclaringClass();
+        return storageClass != null
+                && owner != null
+                && owner != storageClass
+                && getter.getReturnType() == storageClass;
     }
 
     private boolean isConversationDeleteMethod(Method method) {
@@ -4355,6 +4466,7 @@ public class DexFinder {
             nativeMessageByIdMethod = loadMethod("nativeMessageByIdMethod");
             conversationStorageGetter = loadMethod("conversationStorageGetter");
             conversationDeleteMethod = loadMethod("conversationDeleteMethod");
+            conversationStorageGetterMethod = loadMethod("conversationStorageGetterMethod");
             messageClearByTalkerMethod = loadMethod("messageClearByTalkerMethod");
             messageClearBatchMethod = loadMethod("messageClearBatchMethod");
             contactMuteStateMethod = loadMethod("contactMuteStateMethod");
@@ -5644,6 +5756,7 @@ public class DexFinder {
             putMethod(editor, "coreStorageGetter", coreStorageGetter);
             putMethod(editor, "conversationStorageGetter", conversationStorageGetter);
             putMethod(editor, "conversationDeleteMethod", conversationDeleteMethod);
+            putMethod(editor, "conversationStorageGetterMethod", conversationStorageGetterMethod);
             putMethod(editor, "messageClearByTalkerMethod", messageClearByTalkerMethod);
             putMethod(editor, "messageClearBatchMethod", messageClearBatchMethod);
             putMethod(editor, "contactMuteStateMethod", contactMuteStateMethod);

@@ -229,7 +229,9 @@ object ConversationGroupRuntime {
             shareRecentForwardQuery,
             object : MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    if (isExpandingShareRecentQuery() || !isShareRecentQuery() ||
+                    if (isExpandingShareRecentQuery()) return
+                    captureConversationStorage(param.thisObject, parentUpdate, context.hostContext(), generation)
+                    if (!isShareRecentQuery() ||
                         !ConversationGroupStore.isEnabled(context.hostContext())
                     ) {
                         return
@@ -250,6 +252,7 @@ object ConversationGroupRuntime {
         val clickInstalled = hook(click, groupClickHook(click))
         val nativeGroupQueryInstalled = hook(nativeGroupQuery, object : MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
+                captureConversationStorage(param.thisObject, parentUpdate, context.hostContext(), generation)
                 val parent = nativeGroupQueryParent.get()?.takeIf(::isVirtualTalker) ?: return
                 if (param.args?.getOrNull(2) == NATIVE_GROUP_REFRESH_ANCHOR) {
                     param.args[0] = 0
@@ -284,6 +287,7 @@ object ConversationGroupRuntime {
         })
         val nativeGroupMarkReadInstalled = hook(nativeGroupMarkRead, object : MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
+                captureConversationStorage(param.thisObject, parentUpdate, context.hostContext(), generation)
                 if (isVirtualTalker(param.args?.getOrNull(0) as? String)) {
                     param.result = false
                 }
@@ -291,11 +295,11 @@ object ConversationGroupRuntime {
         })
         val nativeSetPinnedInstalled = hook(
             nativeSetPinned,
-            nativeGroupPinnedHook(context.hostContext(), pinned = true)
+            nativeGroupPinnedHook(context.hostContext(), parentUpdate, generation, pinned = true)
         )
         val nativeUnsetPinnedInstalled = hook(
             nativeUnsetPinned,
-            nativeGroupPinnedHook(context.hostContext(), pinned = false)
+            nativeGroupPinnedHook(context.hostContext(), parentUpdate, generation, pinned = false)
         )
         val nativeHideConversationInstalled = hook(
             nativeHideConversation,
@@ -543,9 +547,15 @@ object ConversationGroupRuntime {
         }
     }
 
-    private fun nativeGroupPinnedHook(context: Context, pinned: Boolean): MethodHook {
+    private fun nativeGroupPinnedHook(
+        context: Context,
+        parentUpdate: Method,
+        generation: Long,
+        pinned: Boolean
+    ): MethodHook {
         return object : MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
+                captureConversationStorage(param.thisObject, parentUpdate, context, generation)
                 if (param.result as? Boolean != true) return
                 val talker = param.args?.getOrNull(0) as? String
                 if (!isVirtualTalker(talker)) return
@@ -2037,9 +2047,7 @@ object ConversationGroupRuntime {
     ) {
         if (groups.isEmpty()) return
         val method = parentUpdateMethod ?: return
-        val receiver = conversationStorage?.takeIf(method.declaringClass::isInstance)
-            ?: database.storageObjectForMethod(method)
-            ?: return
+        val receiver = resolveConversationStorage(database, method) ?: return
         groups.groupBy { (group, _) -> group.parentId?.let(::virtualTalker).orEmpty() }
             .forEach { (parentRef, states) ->
                 states.map { (group, _) -> virtualTalker(group.id) }
@@ -2153,9 +2161,14 @@ object ConversationGroupRuntime {
     ): Boolean {
         if (talkers.isEmpty()) return true
         val method = parentUpdateMethod ?: return false
-        val receiver = conversationStorage?.takeIf(method.declaringClass::isInstance)
-            ?: database.storageObjectForMethod(method)
-        if (receiver == null) return false
+        val receiver = resolveConversationStorage(database, method)
+        if (receiver == null) {
+            HLog.e(
+                "$TAG 未找到微信会话存储实例，跳过分组归拢: count=${talkers.size} " +
+                    "parent=$parentRef method=${method.toGenericString()}"
+            )
+            return false
+        }
         return runCatching {
             val usernames = talkers.toTypedArray()
             if (method.parameterTypes.size == 2) {
@@ -2178,6 +2191,22 @@ object ConversationGroupRuntime {
         }.onFailure {
             HLog.e("$TAG 调用微信原生会话归拢失败: count=${talkers.size} ${it.message}", it)
         }.getOrDefault(false)
+    }
+
+    private fun resolveConversationStorage(
+        database: h.Hchat.hooks.api.runtime.WeChatDatabaseApi,
+        method: Method
+    ): Any? {
+        conversationStorage?.takeIf(method.declaringClass::isInstance)?.let { return it }
+        val resolved = database.storageObjectForMethod(method)
+            ?.takeIf(method.declaringClass::isInstance)
+            ?: return null
+        synchronized(lifecycleLock) {
+            if (runtimeActive && conversationStorage == null) {
+                conversationStorage = resolved
+            }
+        }
+        return resolved
     }
 
     private fun captureConversationStorage(candidate: Any?, method: Method, context: Context, generation: Long) {
