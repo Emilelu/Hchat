@@ -100,7 +100,7 @@ object KeywordNotificationRuntime {
         )
     }
 
-    fun shouldAllowBlockedMessageIntoDatabase(context: Context, parsed: WeChatParsedMessage): Boolean {
+    fun shouldBypassMessageBlock(context: Context, parsed: WeChatParsedMessage): Boolean {
         val settings = KeywordNotificationSettings(context)
         if (!settings.isEnabled()) return false
         val talker = parsed.talker
@@ -131,7 +131,7 @@ object KeywordNotificationRuntime {
             false,
             message
         )
-        return matchesDatabaseTrigger(settings, observed, talker)
+        return matchesBlockException(settings, observed, talker)
     }
 
     private fun kindOf(message: WeChatMessage): String {
@@ -194,7 +194,7 @@ object KeywordNotificationRuntime {
         }
     }
 
-    private fun matchesDatabaseTrigger(
+    private fun matchesBlockException(
         settings: KeywordNotificationSettings,
         message: WeChatMessageObserveApi.ObservedMessage,
         talker: String

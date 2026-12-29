@@ -3297,7 +3297,7 @@ internal fun MessageBlockMiuixPage(
                         sp,
                         MessageBlockSettings.KEY_ENABLE,
                         "启用屏蔽消息",
-                        "总开关开启后，仅命中启用模板的新消息会被拦截",
+                        "仅隐藏开启后命中的新消息，关闭后按原位置显示，不补发通知",
                         MessageBlockSettings.DEFAULT_ENABLE
                     )
                 }

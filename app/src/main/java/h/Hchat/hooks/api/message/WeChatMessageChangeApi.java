@@ -7,6 +7,7 @@ import h.Hchat.hooks.api.contact.WeChatAccountApi;
 import h.Hchat.hooks.api.model.DatabaseChange;
 import h.Hchat.hooks.api.model.WeChatMessage;
 import h.Hchat.hooks.api.runtime.WeChatDatabaseListenerApi;
+import h.Hchat.hooks.items.messageblock.MessageBlockRuntime;
 
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -126,8 +127,18 @@ public final class WeChatMessageChangeApi {
     }
 
     private void onDatabaseChanged(DatabaseChange change) {
-        if (change == null || listeners.isEmpty() || !isMessageTable(change.table)) return;
+        if (change == null || !isMessageTable(change.table)) return;
+        if (listeners.isEmpty()) {
+            boolean needsIndex = change.isDelete() && MessageBlockRuntime.hasSuppressed()
+                    || change.isInsert() && MessageBlockRuntime.hasPending();
+            if (!needsIndex) return;
+        }
         WeChatMessage message = resolveMessage(change);
+        // 先绑定入库后的本地 ID，再隔离公共观察、脚本以及后续媒体更新。
+        MessageBlockRuntime.onMessageChange(change, message);
+        if (listeners.isEmpty()) return;
+        if (message != null && !message.isOutgoing()
+                && MessageBlockRuntime.shouldSuppress(message.talker, message.msgSvrId, message.msgId)) return;
         MessageChange event = new MessageChange(change, message);
         for (Listener listener : listeners) {
             try {

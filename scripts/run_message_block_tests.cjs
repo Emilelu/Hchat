@@ -48,7 +48,7 @@ fs.writeFileSync(selection, 'package h.Hchat.hooks.items.messageblock\n' +
     uiSlice('internal fun groupMemberEntry(', '\nsuspend fun loadAvatarBitmap('));
 run(['-Xmx256m', '-cp', compiler.join(path.delimiter), 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler',
     '-no-stdlib', '-no-reflect', '-classpath', [stdlib, json].join(path.delimiter), '-d', artifact, selection,
-    ...['hooks/items/messageblock/MessageBlockFeature.kt', 'hooks/items/messageblock/MessageBlockSettings.kt',
+    ...['hooks/items/messageblock/MessageBlockIndex.kt', 'hooks/items/messageblock/MessageBlockRules.kt', 'hooks/items/messageblock/MessageBlockSettings.kt',
         'hooks/api/model/WeChatMessage.kt', 'hooks/api/model/WeChatMessageTypes.kt',
         'hooks/api/model/WeChatParsedMessage.kt'].map(file => source + file),
     ...fs.readdirSync(path.join(root, tests)).filter(file => file.endsWith('.kt')).map(file => tests + file)]);

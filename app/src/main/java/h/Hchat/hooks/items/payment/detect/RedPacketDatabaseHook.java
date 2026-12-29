@@ -5,6 +5,7 @@ import android.content.ContentValues;
 import android.text.TextUtils;
 
 import h.Hchat.hooks.core.HookRegistry;
+import h.Hchat.hooks.items.messageblock.MessageBlockRuntime;
 import h.Hchat.hooks.items.payment.core.RedPacketSettings;
 import h.Hchat.utils.KavaReflector;
 
@@ -73,9 +74,7 @@ public class RedPacketDatabaseHook {
                 if (!("insert".equals(name)
                         || "insertWithOnConflict".equals(name)
                         || "replace".equals(name)
-                        || "replaceOrThrow".equals(name)
-                        || "update".equals(name)
-                        || "updateWithOnConflict".equals(name))) {
+                        || "replaceOrThrow".equals(name))) {
                     continue;
                 }
                 if (!hasContentValuesArg(method)) continue;
@@ -151,6 +150,10 @@ public class RedPacketDatabaseHook {
 
             String talker = getContentValueString(values, "talker");
             if (TextUtils.isEmpty(talker)) talker = getContentValueString(values, "username");
+            Long msgSvrId = values.getAsLong("msgSvrId");
+            Long msgId = values.getAsLong("msgId");
+            if (MessageBlockRuntime.shouldSuppress(talker,
+                    msgSvrId != null ? msgSvrId : 0L, msgId != null ? msgId : 0L)) return;
 
             String sender = getContentValueString(values, "sendTalker");
             if (TextUtils.isEmpty(sender)) {

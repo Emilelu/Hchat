@@ -299,7 +299,7 @@ AddMsg 字段横向核验：8.0.49/66/68/72/74/76/77/78 的 from/to/type/content
 
 `WeChatApis.message().events()`
 
-订阅 AddMsg 层消息事件和红包事件。API 102 下通过原生调用链在下游执行前按参数顺序派发非空 AddMsg，保留同一次调用中的多条消息，不对普通消息做时间窗口去重。拍一拍仍单独处理。
+订阅 AddMsg 层消息事件和红包事件。API 102 下通过原生调用链在下游执行前按参数顺序派发非空 AddMsg，保留同一次调用中的多条消息，不对普通消息做时间窗口去重。拍一拍仍单独处理。屏蔽消息命中的收件在公共事件和红包事件派发前按账号、会话和服务端 ID 跳过。内部礼物及红包检测通过 WeChatMessageEventApi.isBlockedAddMsg(Object) 复用这一判定。
 
 ```java
 WeChatApis.message().events().subscribeMessage(event -> {
@@ -309,7 +309,7 @@ WeChatApis.message().events().subscribeMessage(event -> {
 
 `WeChatApis.message().changes()`
 
-监听 `message`、`message_*` 和 `*_message` 的新增、更新和删除。成功写入后，按写入表和本地 `msgId` 回读一次完整记录，未命中时使用本次 `ContentValues`，删除事件只携带数据库变更。无订阅者时跳过回读。普通 `getMessageById(msgId)` 调用仍支持跨表查找。
+监听 `message`、`message_*` 和 `*_message` 的新增、更新和删除。成功写入后，按写入表和本地 `msgId` 回读一次完整记录，未命中时使用本次 `ContentValues`，删除事件只携带数据库变更。无订阅者且无待确认的屏蔽消息时跳过回读。写入成功后先关联屏蔽消息的本地 ID，再过滤被屏蔽的入站记录和后续更新。删除事件照常派发。解除屏蔽仅刷新显示，不派发历史新消息。普通 `getMessageById(msgId)` 调用仍支持跨表查找。
 
 ```java
 WeChatApis.message().changes().subscribe(change -> {
