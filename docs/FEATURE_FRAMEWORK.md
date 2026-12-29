@@ -1532,11 +1532,11 @@ dexsql 核对了 8.0.49、58、66、68、72、74、76、77、78、80、81 的撤
 
 防撤回提示模板支持 `{name}`、`{content}`、`{sendTime}` 和 `{recallTime}`，设置页分别显示为撤回者、文字内容、发送时间和撤回时间。发送时间取被撤回原消息的创建时间；撤回时间优先取微信撤回事件的服务端时间，无法解析时回退到本机收到事件的时间。模板包含任一时间变量时显示共用的时间格式输入，默认 `yyyy-MM-dd HH:mm:ss`；保存前按 `SimpleDateFormat` 校验，运行时遇到旧配置或异常格式则回退默认格式。
 
-`防撤回`开启“保留自己撤回的内容”时不能只恢复 `message` 表字段。8.0.66/68/72/74 已逆向确认，撤回入口会先调用 `MsgProcessingManager` 清理 `talker_msgId` 对应的 `MsgProcessingInfo` 内存/MMKV 记录，图片、视频、语音等媒体查看依赖该处理信息；模块应动态定位该清理方法，并且只阻止已确认处于自己撤回链路的媒体消息清理处理信息，而不是拦截通用 `File.delete()`。
+`防撤回`开启“保留自己撤回的内容”时不能只恢复 `message` 表字段。8.0.66/68/72/74 已逆向确认，撤回入口会先调用 `MsgProcessingManager` 清理 `talker_msgId` 对应的 `MsgProcessingInfo` 内存/MMKV 记录，图片、视频、语音等媒体查看依赖该处理信息；模块应动态定位该清理方法，并且只阻止已确认处于自己撤回链路的非系统消息清理处理信息，而不是拦截通用 `File.delete()`。
 
 拦截自己撤回的消息存储更新时必须按目标方法返回类型返回兼容值：`int` 返回 `0`、`boolean` 返回 `false`、`void` 返回 `null`。不要对 primitive 返回方法直接 `setResult(null)`，否则 8.0.74 这类版本会在 `NetSceneRevokeMsg.onGYNetEnd` 拆箱时闪退。
 
-8.0.49/58 没有 `MsgProcessingManager`，自己撤回回包会先调用旧版统一媒体清理入口，再更新 `message` 表。49 已确认 `NetSceneRevokeMsg.onGYNetEnd -> tj0.a9.e(k9,false)`，58 已确认 `NetSceneRevokeMsg.onGYNetEnd -> fq0.x8.e(q9,false)`；这类旧版入口按 `MicroMsg.NetSceneRevokeMsg` / `[oneliang][doSceneEnd.revokeMsg]` / `cannot find the msg:%d after revoke.` 动态定位，只拦调用栈来自 `NetSceneRevokeMsg.onGYNetEnd`、第二个参数为 `false`、消息是自己发送且类型为图片/语音/视频/表情的调用，避免影响普通删除消息。
+8.0.49/58/80/81 的自己撤回回包都会先调用 `MsgInfoStorageLogic` 统一媒体清理入口（触发各 `IMessageExtension.onPreDelMessage` 清理图片/视频/语音/表情/应用消息本地文件与附件表），再更新 `message` 表：49 为二参 `tj0.a9.e(k9,false)`，58 为二参 `fq0.x8.e(q9,false)`，80 与 81 升级为三参枚举重载（80 为 `w41.ba.g(f9,false,w41.ja.REVOKE)`，81 为 `o61.ba.h(i9,false,o61.ja.REVOKE)`，且仅 `DELETE` 会进 `MsgProcessingManager`）；此外 80/81 的 `MicroMsg.RevokeMsgHandler` 批量撤回协程（80 为 `gg0.s`、81 为 `mh0.s`）也走同一三参入口与 `j9.ke`，而大文件消息（`0x41000031`）在 49/80/81 均通过含 `"pause msg:%s send, result:%s"` 的异步任务调用附件删除方法（49 为 `o44.l.e7(long)`、80 为 `sb5.j.Nj(long,String)`、81 为 `og5.j.hk(long,String)`）删文件和 `AppAttachInfo`。模块统一按 `NetSceneRevokeMsg.onGYNetEnd`、`requestBatchMsgRevoke: resp: ` 与 `"pause msg:%s send, result:%s"` 动态定位并按新缓存键缓存，仅在自己发送的非系统消息处于撤回链路（三参 `REVOKE` 且第二个参数为 `false`，或二参调用栈来自撤回回调，或文件清理来自对应异步撤回任务）时阻止清理，不影响正常删除消息。
 
 ## 兼容性自检
 

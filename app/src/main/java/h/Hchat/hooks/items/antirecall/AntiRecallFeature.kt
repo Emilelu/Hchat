@@ -35,7 +35,9 @@ class AntiRecallFeature : BaseFeature() {
     @Volatile private var messageStorageHookInstalled = false
     @Volatile private var selfRecallStorage: SelfRecallStorage? = null
     @Volatile private var msgProcessingHookInstalled = false
-    @Volatile private var legacyCleanupHookInstalled = false
+    @Volatile private var selfRecallMediaCleanupHookInstalled = false
+    @Volatile private var selfRecallFileCleanupHookInstalled = false
+    @Volatile private var selfRecallFileCleanupRunners: Set<String> = emptySet()
 
     override fun featureId(): String = ID
 
@@ -69,7 +71,8 @@ class AntiRecallFeature : BaseFeature() {
         val revokeEntries = locateRevokeEntries(context)
         installMsgProcessingClearHook(context)
         if (selfRecallStorage == null) selfRecallStorage = locateSelfRecallStorage(context)
-        installLegacySelfRecallMediaCleanupHook(context)
+        installSelfRecallMediaCleanupHook(context)
+        installSelfRecallFileCleanupHook(context)
         installMessageStorageRevokeHook(context, revokeEntries)
         if (!revokeEntryInstalled) {
             var installed = false
@@ -110,7 +113,7 @@ class AntiRecallFeature : BaseFeature() {
         }
         return revokeEntryInstalled &&
             messageStorageHookInstalled &&
-            (msgProcessingHookInstalled || legacyCleanupHookInstalled)
+            selfRecallMediaCleanupHookInstalled
     }
 
     private fun publishRecallEvent(
@@ -215,10 +218,16 @@ class AntiRecallFeature : BaseFeature() {
                     if (storage != null && method == storage.update && storage.isMarked(msg) &&
                         msgId > 0L && messageObjectMsgId(msg) == msgId
                     ) {
-                        // 构造请求时原消息类型还未改变，回包时微信已把 isSend 改为 0。
-                        val caller = Throwable().stackTrace.firstOrNull { it.className == storage.callback.declaringClass.name }
-                        val request = caller?.methodName == "<init>" && messageObjectIsSend(msg)
-                        val reply = caller?.methodName == storage.callback.name && isWechatRecallType(type)
+                        // 构造请求时原消息类型还未改变，回包时微信已把 isSend 改为 0；8.0.80/81 批量撤回走 RevokeMsgHandler 协程。
+                        val stack = Throwable().stackTrace
+                        val callbackCaller = stack.firstOrNull { it.className == storage.callback.declaringClass.name }
+                        val batchCaller = storage.batchHandlerClassName?.let { batchClass ->
+                            stack.firstOrNull { it.className == batchClass }
+                        }
+                        val request = (callbackCaller?.methodName == "<init>" && messageObjectIsSend(msg)) ||
+                            (batchCaller != null && !isWechatRecallType(type) && messageObjectIsSend(msg))
+                        val reply = (callbackCaller?.methodName == storage.callback.name && isWechatRecallType(type)) ||
+                            (batchCaller != null && isWechatRecallType(type))
                         if (request || reply) {
                             storage.clearMark(msg)
                             if (reply) markSelfRecallMsgId(msgId)
@@ -290,15 +299,16 @@ class AntiRecallFeature : BaseFeature() {
         msgProcessingHookInstalled = installed
     }
 
-    private fun installLegacySelfRecallMediaCleanupHook(context: FeatureContext) {
-        if (legacyCleanupHookInstalled) return
-        val methods = selfRecallStorage?.legacyCleanup ?: locateLegacySelfRecallMediaCleanupMethods(context)
+    private fun installSelfRecallMediaCleanupHook(context: FeatureContext) {
+        if (selfRecallMediaCleanupHookInstalled) return
+        val methods = selfRecallStorage?.mediaCleanup?.takeIf { it.isNotEmpty() }
+            ?: locateSelfRecallMediaCleanupMethods(context)
         var installed = false
         methods.forEach { method ->
             try {
-                HookRegistry.get().intercept(method, "${ID}.legacy_media_cleanup") { chain ->
+                HookRegistry.get().intercept(method, "${ID}.self_recall_media_cleanup") { chain ->
                     if (isAntiRecallEnabled(context) && keepSelfRecallEnabled(context) &&
-                        shouldBlockLegacySelfRecallMediaCleanup(chain.args.toTypedArray())
+                        shouldBlockSelfRecallMediaCleanup(chain.args.toTypedArray())
                     ) {
                         null
                     } else {
@@ -307,10 +317,37 @@ class AntiRecallFeature : BaseFeature() {
                 }
                 installed = true
             } catch (e: Throwable) {
-                logError("旧版自己撤回媒体清理Hook安装失败", e)
+                logError("自己撤回媒体清理Hook安装失败 $method", e)
             }
         }
-        legacyCleanupHookInstalled = installed
+        selfRecallMediaCleanupHookInstalled = installed
+        if (methods.isEmpty()) {
+            logError("自己撤回媒体清理方法未找到", null)
+        }
+    }
+
+    private fun installSelfRecallFileCleanupHook(context: FeatureContext) {
+        if (selfRecallFileCleanupHookInstalled) return
+        val target = locateSelfRecallFileCleanup(context) ?: return
+        selfRecallFileCleanupRunners = target.runnerClasses
+        var installed = false
+        target.deleteMethods.forEach { method ->
+            try {
+                HookRegistry.get().intercept(method, "${ID}.self_recall_file_cleanup") { chain ->
+                    if (isAntiRecallEnabled(context) && keepSelfRecallEnabled(context) &&
+                        shouldBlockSelfRecallFileCleanup(chain.args.toTypedArray())
+                    ) {
+                        null
+                    } else {
+                        chain.proceed()
+                    }
+                }
+                installed = true
+            } catch (e: Throwable) {
+                logError("自己撤回文件附件清理Hook安装失败 $method", e)
+            }
+        }
+        selfRecallFileCleanupHookInstalled = installed
     }
 
     private fun locateMessageStorageUpdateMethods(
@@ -396,7 +433,7 @@ class AntiRecallFeature : BaseFeature() {
         if (first != null && isWechatMessageClass(first.javaClass)) {
             val msgId = messageObjectMsgId(first)
             val type = messageObjectType(first)
-            if (selfRecallMsgIds.contains(msgId) && isMediaMessageType(type)) {
+            if (selfRecallMsgIds.contains(msgId) && isRetainableSelfRecallMessageType(type)) {
                 return true
             }
         }
@@ -407,14 +444,19 @@ class AntiRecallFeature : BaseFeature() {
         return false
     }
 
-    private fun shouldBlockLegacySelfRecallMediaCleanup(args: Array<Any?>?): Boolean {
+    internal fun shouldBlockSelfRecallMediaCleanup(args: Array<Any?>?): Boolean {
         if (args == null || args.size < 2) return false
         val msg = args[0] ?: return false
         if (!isWechatMessageClass(msg.javaClass)) return false
         if (args[1] != false) return false
-        if (!isInNetSceneRevokeMsgCallback()) return false
+        val isRevokeReason = if (args.size >= 3 && args[2] is Enum<*>) {
+            (args[2] as Enum<*>).name == "REVOKE"
+        } else {
+            isInSelfRecallFlow()
+        }
+        if (!isRevokeReason) return false
         val type = messageObjectType(msg)
-        if (!isMediaMessageType(type)) return false
+        if (!isRetainableSelfRecallMessageType(type)) return false
         val msgId = messageObjectMsgId(msg)
         val outgoing = selfRecallMsgIds.contains(msgId) || messageObjectIsSend(msg)
         if (!outgoing) return false
@@ -422,11 +464,30 @@ class AntiRecallFeature : BaseFeature() {
         return true
     }
 
-    private fun isInNetSceneRevokeMsgCallback(): Boolean {
+    internal fun shouldBlockSelfRecallFileCleanup(args: Array<Any?>?): Boolean {
+        if (args.isNullOrEmpty()) return false
+        if (!isInSelfRecallFileCleanupRunner()) return false
+        val msgId = (args[0] as? Number)?.toLong() ?: 0L
+        if (msgId > 0L) markSelfRecallMsgId(msgId)
+        return true
+    }
+
+    private fun isInSelfRecallFlow(): Boolean {
+        val storage = selfRecallStorage
+        val callbackClass = storage?.callback?.declaringClass?.name
+        val callbackName = storage?.callback?.name
+        val batchClass = storage?.batchHandlerClassName
         return Throwable().stackTrace.any { element ->
-            element.methodName == "onGYNetEnd" &&
-                element.className.startsWith("com.tencent.mm.modelsimple.")
+            (callbackClass != null && element.className == callbackClass && element.methodName == callbackName) ||
+                (batchClass != null && element.className == batchClass) ||
+                (element.methodName == "onGYNetEnd" && element.className.startsWith("com.tencent.mm.modelsimple."))
         }
+    }
+
+    private fun isInSelfRecallFileCleanupRunner(): Boolean {
+        val runners = selfRecallFileCleanupRunners
+        if (runners.isEmpty()) return false
+        return Throwable().stackTrace.any { element -> runners.contains(element.className) }
     }
 
     private fun installSelfRecallUpdateHook(context: FeatureContext) {
@@ -873,8 +934,8 @@ class AntiRecallFeature : BaseFeature() {
             type == MEDIA_RECALLED_MESSAGE_TYPE
     }
 
-    private fun isMediaMessageType(type: Int): Boolean {
-        return type == 3 || type == 34 || type == 43 || type == 47
+    private fun isRetainableSelfRecallMessageType(type: Int): Boolean {
+        return type > 0 && !WeChatMessageTypes.isSystem(type) && !isWechatRecallType(type)
     }
 
     private fun payloadFlag(payload: Any?): Int {
@@ -1004,17 +1065,21 @@ class AntiRecallFeature : BaseFeature() {
         val prefs = methodCachePrefs ?: return null
         val key = methodCacheKey(context)
         val loader = context.hostClassLoader()
-        val cached = DexMethodCache.loadList(prefs, key, loader, "self_recall_storage")
-        if (cached.size >= 3 && cached[0].name == "onGYNetEnd" && isMessageStorageUpdateMethod(cached[1]) &&
-            cached.drop(3).all(::isLegacySelfRecallMediaCleanupMethod)
+        val cached = DexMethodCache.loadList(prefs, key, loader, "self_recall_storage_v2")
+        if (cached.size >= 4 && cached[0].name == "onGYNetEnd" && isMessageStorageUpdateMethod(cached[1]) &&
+            cached.drop(3).all(::isSelfRecallMediaCleanupMethod)
         ) {
-            val field = prefs.getString("self_recall_mark", null)?.let {
+            val field = prefs.getString("$key:self_recall_mark_v2", null)?.let {
                 runCatching { DexField(it).getFieldInstance(loader) }.getOrNull()
             }
             if (field != null && field.type == Integer.TYPE && field.name != "field_flag" && !KavaReflector.isStatic(field) &&
                 field.declaringClass.isAssignableFrom(cached[1].parameterTypes[1]) &&
                 isMarkSetter(cached[2], field)
-            ) return SelfRecallStorage(cached[0], cached[1], cached[2], field, cached.drop(3))
+            ) {
+                val batchClass = prefs.getString("$key:self_recall_batch_handler_v2", null)
+                    ?.takeIf { it.isNotBlank() }
+                return SelfRecallStorage(cached[0], cached[1], cached[2], field, cached.drop(3), batchClass)
+            }
         }
         return runCatching {
             val bridge = context.dexKitBridge()
@@ -1035,10 +1100,21 @@ class AntiRecallFeature : BaseFeature() {
                 }
             }
             val method = callback.getMethodInstance(loader)
-            prefs.edit().putString("self_recall_mark", mark.descriptor).apply()
-            val legacyCleanup = invoked.filter(::isLegacySelfRecallMediaCleanupMethod)
-            DexMethodCache.saveList(prefs, key, "self_recall_storage", listOf(method, update, setter) + legacyCleanup)
-            SelfRecallStorage(method, update, setter, field, legacyCleanup)
+            val mediaCleanup = invoked.filter(::isSelfRecallMediaCleanupMethod)
+            val batchClass = findSelfRecallBatchHandlerClassName(context)
+            prefs.edit()
+                .putString("$key:self_recall_mark_v2", mark.descriptor)
+                .putString("$key:self_recall_batch_handler_v2", batchClass.orEmpty())
+                .apply()
+            if (mediaCleanup.isNotEmpty()) {
+                DexMethodCache.saveList(
+                    prefs,
+                    key,
+                    "self_recall_storage_v2",
+                    listOf(method, update, setter) + mediaCleanup
+                )
+            }
+            SelfRecallStorage(method, update, setter, field, mediaCleanup, batchClass)
         }.getOrElse {
             logError("定位自己撤回标记失败 WeChat=${WeChatApis.version()?.versionName()} NetSceneRevokeMsg.onGYNetEnd", it)
             null
@@ -1057,6 +1133,18 @@ class AntiRecallFeature : BaseFeature() {
         }).single { it.methodName == "onGYNetEnd" }
     }
 
+    private fun findSelfRecallBatchHandlerClassName(context: FeatureContext): String? {
+        return runCatching {
+            context.dexKitBridge().findMethod(org.luckypray.dexkit.query.FindMethod().apply {
+                matcher(org.luckypray.dexkit.query.matchers.MethodMatcher().apply {
+                    usingStrings(listOf("requestBatchMsgRevoke: resp: "))
+                })
+            }).firstOrNull { it.methodName == "invokeSuspend" }
+                ?.declaredClassName
+                ?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
     private fun selfRecallInvokes(context: FeatureContext, callback: MethodData): List<Method> {
         return callback.invokes.mapNotNull { data ->
             runCatching { data.getMethodInstance(context.hostClassLoader()) }.getOrNull()
@@ -1068,28 +1156,82 @@ class AntiRecallFeature : BaseFeature() {
             method.returnType == Void.TYPE && method.parameterTypes.contentEquals(arrayOf(Integer.TYPE))
     }
 
-    private fun locateLegacySelfRecallMediaCleanupMethods(context: FeatureContext): List<Method> {
-        loadCachedMethods(context, "legacy_self_recall_media_cleanup")
-            .filter { isLegacySelfRecallMediaCleanupMethod(it) }
+    private fun locateSelfRecallMediaCleanupMethods(context: FeatureContext): List<Method> {
+        loadCachedMethods(context, "self_recall_media_cleanup_v2")
+            .filter { isSelfRecallMediaCleanupMethod(it) }
             .takeIf { it.isNotEmpty() }
             ?.let { return it }
         return runCatching {
             val methods = selfRecallInvokes(context, findSelfRecallCallback(context))
-                .filter(::isLegacySelfRecallMediaCleanupMethod)
-            saveCachedMethods(context, "legacy_self_recall_media_cleanup", methods)
+                .filter(::isSelfRecallMediaCleanupMethod)
+            saveCachedMethods(context, "self_recall_media_cleanup_v2", methods)
             methods
         }.getOrElse {
-            logError("定位旧版自己撤回媒体清理方法失败", it)
+            logError("定位自己撤回媒体清理方法失败", it)
             emptyList()
         }
     }
 
-    private fun isLegacySelfRecallMediaCleanupMethod(method: Method): Boolean {
+    private fun locateSelfRecallFileCleanup(context: FeatureContext): SelfRecallFileCleanup? {
+        val prefs = methodCachePrefs
+        val key = methodCacheKey(context)
+        val cachedMethods = loadCachedMethods(context, "self_recall_file_cleanup_v1")
+            .filter(::isSelfRecallFileDeleteMethod)
+        val cachedRunners = prefs?.getString("$key:self_recall_file_runners_v1", null)
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.toSet()
+            .orEmpty()
+        if (cachedMethods.isNotEmpty() && cachedRunners.isNotEmpty()) {
+            return SelfRecallFileCleanup(cachedMethods, cachedRunners)
+        }
+        return runCatching {
+            val loader = context.hostClassLoader()
+            val runMethods = context.dexKitBridge().findMethod(org.luckypray.dexkit.query.FindMethod().apply {
+                matcher(org.luckypray.dexkit.query.matchers.MethodMatcher().apply {
+                    usingStrings(listOf("pause msg:%s send, result:%s"))
+                })
+            }).filter { it.methodName == "run" && it.paramCount == 0 }
+            val runners = LinkedHashSet<String>()
+            val deleteMethods = LinkedHashSet<Method>()
+            for (runMethod in runMethods) {
+                val runnerName = runMethod.declaredClassName
+                if (runnerName.isNotBlank()) runners.add(runnerName)
+                for (invoke in runMethod.invokes) {
+                    val target = runCatching { invoke.getMethodInstance(loader) }.getOrNull() ?: continue
+                    if (isSelfRecallFileDeleteMethod(target)) deleteMethods.add(target)
+                }
+            }
+            val methodList = deleteMethods.toList()
+            if (methodList.isNotEmpty() && runners.isNotEmpty()) {
+                saveCachedMethods(context, "self_recall_file_cleanup_v1", methodList)
+                prefs?.edit()?.putString("$key:self_recall_file_runners_v1", runners.joinToString(","))?.apply()
+                SelfRecallFileCleanup(methodList, runners)
+            } else {
+                null
+            }
+        }.getOrElse {
+            logError("定位自己撤回文件附件清理方法失败", it)
+            null
+        }
+    }
+
+    internal fun isSelfRecallMediaCleanupMethod(method: Method): Boolean {
+        if (!KavaReflector.isStatic(method)) return false
         val types = method.parameterTypes
-        return method.returnType == Void.TYPE &&
-            types.size == 2 &&
-            isWechatMessageClass(types[0]) &&
-            types[1] == java.lang.Boolean.TYPE
+        if (method.returnType != Void.TYPE) return false
+        if (types.size != 2 && types.size != 3) return false
+        if (!isWechatMessageClass(types[0]) || types[1] != java.lang.Boolean.TYPE) return false
+        return types.size == 2 || types[2].isEnum
+    }
+
+    internal fun isSelfRecallFileDeleteMethod(method: Method): Boolean {
+        if (KavaReflector.isStatic(method) || KavaReflector.isAbstract(method)) return false
+        if (method.returnType != Void.TYPE) return false
+        val types = method.parameterTypes
+        return (types.size == 1 && types[0] == java.lang.Long.TYPE) ||
+            (types.size == 2 && types[0] == java.lang.Long.TYPE && types[1] == String::class.java)
     }
 
     private fun isMsgProcessingClearByMessage(method: Method): Boolean {
@@ -1188,7 +1330,8 @@ class AntiRecallFeature : BaseFeature() {
         val update: Method,
         private val setter: Method,
         private val mark: Field,
-        val legacyCleanup: List<Method>
+        val mediaCleanup: List<Method>,
+        val batchHandlerClassName: String? = null
     ) {
         fun isMarked(msg: Any): Boolean {
             val bits = KavaReflector.readField(mark, msg) as? Int ?: return false
@@ -1218,6 +1361,11 @@ class AntiRecallFeature : BaseFeature() {
             return saved
         }
     }
+
+    private data class SelfRecallFileCleanup(
+        val deleteMethods: List<Method>,
+        val runnerClasses: Set<String>
+    )
 
     private data class RevokeEntry(
         val method: Method,
