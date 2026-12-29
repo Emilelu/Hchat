@@ -238,7 +238,7 @@ public final class WeChatMessageApi {
             return false;
         }
         if (isAppMsgXml(normalized)) {
-            return sendAppMsgXml(talker, normalized);
+            return sendAppMsgXml(talker, normalized, null);
         }
         return sendRaw(talker, normalized, MESSAGE_TYPE_APP_XML);
     }
@@ -287,20 +287,27 @@ public final class WeChatMessageApi {
             log("发送引用失败: messageStore未就绪");
             return false;
         }
-        WeChatMessage source = messageStoreApi.getMessageById(msgId);
+        WeChatMessage source = messageStoreApi.getMessageById(talker, msgId);
+        if (source == null) source = messageStoreApi.getMessageBySvrId(talker, msgId);
         if (source == null) {
-            source = messageStoreApi.getMessageBySvrId(msgId);
-        }
-        if (source == null) {
-            log("发送引用失败: 未找到源消息 msgId/msgSvrId=" + msgId);
+            log("发送引用失败: 未在目标会话找到源消息");
             return false;
         }
-        String xml = buildQuoteXml(talker, source, content);
-        if (TextUtils.isEmpty(xml)) {
-            log("发送引用失败: 构造引用XML失败 msgId=" + msgId);
+        return sendQuote(talker, source, content, Collections.emptyList());
+    }
+
+    /** AddMsg 可能先于写库到达。原消息已有服务端 ID 时可直接构造引用。 */
+    public boolean sendQuote(String talker, WeChatMessage source, String content, List<String> atWxIds) {
+        if (TextUtils.isEmpty(talker) || source == null || !talker.equals(source.talker)
+                || (source.msgId <= 0L && source.msgSvrId <= 0L)) {
+            log("发送引用失败: 源消息无效或会话不匹配");
             return false;
         }
-        return sendXml(talker, xml);
+        List<String> mentions = cleanAtList(atWxIds);
+        String msgSource = mentions.isEmpty() ? "" : "<msgsource><atuserlist>"
+                + escapeXml(join(mentions)) + "</atuserlist></msgsource>";
+        String xml = buildQuoteXml(talker, source, content, msgSource);
+        return sendAppMsgXml(talker, xml, msgSource);
     }
 
     public boolean revoke(long msgId) {
@@ -906,7 +913,7 @@ public final class WeChatMessageApi {
         }
     }
 
-    private boolean sendAppMsgXml(String talker, String xml) {
+    private boolean sendAppMsgXml(String talker, String xml, String quoteMsgSource) {
         Method sendMethod = dexFinder != null ? dexFinder.sendXmlAppMsgMethod : null;
         if (sendMethod == null) {
             prepareSendXml();
@@ -922,7 +929,11 @@ public final class WeChatMessageApi {
             }
             sanitizeAppMessageForSend(appMessage);
 
-            String msgSource = extractMsgSource(xml);
+            if (quoteMsgSource != null && !prepareQuoteItem(appMessage, quoteMsgSource)) {
+                log("发送引用失败: 微信未解析有效的引用对象 " + sendMethod);
+                return false;
+            }
+            String msgSource = quoteMsgSource != null ? quoteMsgSource : extractMsgSource(xml);
             Object[] args = buildSendAppMsgArgs(sendMethod, appMessage, talker, xml, msgSource);
             if (args.length >= 12 && args[9] == null) {
                 log("发送XML失败: MsgIdTalker参数创建失败");
@@ -944,6 +955,19 @@ public final class WeChatMessageApi {
             log("发送XML异常: " + e.getClass().getSimpleName() + ": " + e.getMessage());
             return false;
         }
+    }
+
+    // 8.0.49 至 81 的 AppMsgLogic 对 type 57 从 MsgQuoteItem.n 读取本次发送的 msgSource。
+    // refermsg.msgsource 属于原消息，不能把原消息的 @ 名单带到回复中。
+    private boolean prepareQuoteItem(Object appMessage, String msgSource) {
+        for (Field field : KavaReflector.declaredFields(appMessage.getClass())) {
+            if (KavaReflector.isStatic(field)
+                    || !field.getType().getName().equals("com.tencent.mm.plugin.msgquote.model.MsgQuoteItem")) continue;
+            Object item = KavaReflector.readField(field, appMessage);
+            if (item == null) return false;
+            return msgSource.isEmpty() || KavaReflector.writeField(item, "n", msgSource);
+        }
+        return false;
     }
 
     static void sanitizeAppMessageForSend(Object appMessage) {
@@ -1156,7 +1180,7 @@ public final class WeChatMessageApi {
         return text;
     }
 
-    private String buildQuoteXml(String talker, WeChatMessage source, String titleContent) {
+    private String buildQuoteXml(String talker, WeChatMessage source, String titleContent, String msgSource) {
         String title = safeTitle(titleContent, source);
         String quoteTalker = safeQuoteTalker(talker, source);
         String quoteSender = safeQuoteSender(source);
@@ -1169,8 +1193,7 @@ public final class WeChatMessageApi {
         int quoteType = safeQuoteType(source);
         String escapedMsgSource = escapeXml(quoteMsgSource);
         String escapedQuoteContent = escapeXml(quoteContent);
-        return "<?xml version=\"1.0\"?>"
-                + "<msg>"
+        return "<msg>"
                 + "<appmsg appid=\"\" sdkver=\"0\">"
                 + "<title>" + escapeXml(title) + "</title>"
                 + "<type>57</type>"
@@ -1186,6 +1209,7 @@ public final class WeChatMessageApi {
                 + "<createtime>" + createTimeSeconds + "</createtime>"
                 + "</refermsg>"
                 + "</appmsg>"
+                + msgSource
                 + "<fromusername>" + escapeXml(currentSender) + "</fromusername>"
                 + "<scene>0</scene>"
                 + "<appinfo><version>1</version><appname></appname></appinfo>"

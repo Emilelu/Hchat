@@ -9,6 +9,8 @@ import android.text.TextUtils;
 import android.view.View;
 
 import h.Hchat.dexkit.DexFinder;
+import h.Hchat.hooks.api.media.WeChatInternalServices;
+import h.Hchat.utils.HLog;
 import h.Hchat.utils.KavaReflector;
 
 import java.lang.ref.Reference;
@@ -254,7 +256,7 @@ public final class WeChatDatabaseApi {
     private Object invokeMsgFeatureGetById(String talker, long msgId) {
         Method featureMethod = dexFinder != null ? dexFinder.nativeMessageByIdMethod : null;
         if (featureMethod == null || dexFinder.localMessageClass == null) return null;
-        Object service = h.Hchat.hooks.api.media.WeChatInternalServices.getService(
+        Object service = WeChatInternalServices.getService(
                 dexFinder, featureMethod.getDeclaringClass());
         if (service == null && !KavaReflector.isStatic(featureMethod)) return null;
         String effectiveTalker = !TextUtils.isEmpty(talker) ? talker : "talker-ignore";
@@ -343,6 +345,19 @@ public final class WeChatDatabaseApi {
         if (method == null) return null;
         Class<?> owner = method.getDeclaringClass();
         if (owner == null) return null;
+        // 会话存储由 MessengerFoundation 按账号懒加载。每次操作都取当前实例，避免复用上个账号的对象。
+        Method getter = dexFinder != null ? dexFinder.conversationStorageGetter : null;
+        if (getter != null && getter.getReturnType() == owner) {
+            Object service = WeChatInternalServices.getService(dexFinder, getter.getDeclaringClass());
+            if (service == null) return null;
+            try {
+                Object conversation = KavaReflector.invokeOrThrow(getter, service);
+                return owner.isInstance(conversation) ? conversation : null;
+            } catch (Throwable e) {
+                HLog.e("[Hchat:Database] 获取原生会话存储失败: " + getter, e);
+                return null;
+            }
+        }
         String cacheKey = owner.getName();
         Object cached = storageObjectCache.get(cacheKey);
         if (cached != null) {

@@ -249,7 +249,9 @@ boolean ok = WeChatApis.message().sender().sendQuote(talker, msgId, "这是引�
 规则：
 
 - `sendQuote(talker, msgId, content)` 对外保持 WA 同款 `talker/msgId/content` 语义。
-- 当前实现会先从 `message` 表读取 `msgId` 对应源消息；如果未命中，会把传入值按 `msgSvrId` 再查一次，兼容 PB observe 事件只有服务端消息 ID 的场景。命中源消息后按微信引用消息真实结构拼出 `<appmsg><type>57</type><refermsg>...</refermsg></appmsg>`，最后复用 `sendXml()` 的 AppMsg 发送链路。
+- 按 ID 发送时先查 `getMessageById(talker, msgId)`，未命中时再查 `getMessageBySvrId(talker, msgSvrId)`。主表和分表查询都带会话条件。
+- `sendQuote(talker, WeChatMessage source, content, List<String> atWxIds)` 直接使用观察事件或存储返回的原消息，支持本地 ID 为零、已有服务端 ID 的 AddMsg 事件。发送前检查目标会话和微信解析出的 `MsgQuoteItem`，再通过 AppMsgLogic 发送类型 57 的消息。
+- dexsql 核对 8.0.49、58、66、68、72、74、76、77、78、80、81 的 AppMsgLogic，引用发送从 `MsgQuoteItem.n` 读取本次消息的 `msgSource`。原消息的 `refermsg.msgsource` 和本次回复的 `atuserlist` 独立填写。
 - 引用块会带上 `type/svrid/fromusr/chatusr/displayname/msgsource/content/createtime`；这些字段是根据微信 `MsgQuoteItem` 和线上真实引用消息 XML 确认的，其中 `fromusr` 是被引用消息所在会话，`chatusr` 是被引用消息发送者，`fromusername` 是当前发送引用的人。
 - 如果 `content` 为空，会回退使用源消息正文作为引用回复标题。
 
@@ -454,7 +456,7 @@ WeChatApis.contact().verifyUser().verifyUser(wxid, ticket, scene, privacy);
 
 联系人搜索、批量联系人、公众号和群成员完整信息只读取 `rcontact/img_flag/chatroom` 稳定字段。群聊备注来自 `rcontact.conRemark`，群列表展示需要同时合并 `chatroom` 的成员资料和 `rcontact` 的备注字段。标签读取使用微信 `ContactLabel(labelID,labelName)` 表；名单加载会一次读取 `rcontact.contactLabelIds` 并在内存中关联全部标签成员，不能按标签数量逐个重复扫描联系人表。`modifyContactLabelList(...)` 保留联系人已有的有效标签并追加指定标签，`replaceContactLabelList(...)` 则用传入名称精确替换整组标签，空列表会清空全部标签。两者都会先用标签表把全部名称解析成已验证的 ID，并按微信格式生成以 `\u0000` 结尾的 ID 串；存在尚未同步的标签时直接返回失败，历史无效 ID 也不会继续带入请求。好友备注修改会先尝试微信 `setcontactproperty` 同步接口，成功后刷新 `rcontact.conRemark`；旧版本没有该 CGI 时改走微信联系人存储原生保存入口，再刷新本地联系人表，不做只改本地数据库的假备注。已用 DexClub 在 8.0.49、8.0.58、8.0.66、8.0.68、8.0.72、8.0.74、8.0.76 确认 `ContactLabel/labelID/labelName` 与 `rcontact/contactLabelIds` 锚点存在；原生标签名称转 ID 方法在 8.0.49、8.0.58 返回 ID 列表，在 8.0.66、8.0.68、8.0.72、8.0.74、8.0.76 直接返回 ID 串，因此公共 API 不再按单一返回类型猜测该方法。8.0.72、8.0.74、8.0.76 确认普通联系人备注同步 CGI 为 `/cgi-bin/micromsg-bin/setcontactproperty`，type 为 `10022`，请求字段为 username、payload.remark 和可选 from_roomname；8.0.49、8.0.58、8.0.66、8.0.68 未命中该 CGI 字符串，按微信旧版联系人存储保存路径处理。
 
-通过好友申请使用微信原生 `NetSceneVerifyUser`，opcode 固定为 `3`，请求 URI 为 `/cgi-bin/micromsg-bin/verifyuser`。脚本 `onNewFriend(...)` 会优先把 `fromusername/username` 解析为可聊天的真实联系人 ID，并短时缓存 `encryptusername` 这类 `v3_...@stranger` 验证用户名；脚本随后调用 `verifyUser(wxid, ticket, scene)` 时会自动映射回验证用户名发包。已用 DexClub 确认 8.0.49 的构造为 `int,String,String,int,String,int`，8.0.58、8.0.66、8.0.68、8.0.72、8.0.74 的构造为 `int,String,String,int,String,int,List,Object`；运行时按字符串锚点解析类，不写死混淆类名。
+通过好友申请使用微信原生 `NetSceneVerifyUser`，opcode 固定为 `3`，请求 URI 为 `/cgi-bin/micromsg-bin/verifyuser`。脚本 `onNewFriend(...)` 会优先把 `fromusername/username` 解析为可聊天的真实联系人 ID，并短时缓存 `encryptusername` 这类 `v3_...@stranger` 验证用户名；脚本随后调用 `verifyUser(wxid, ticket, scene)` 时会自动映射回验证用户名发包。dexsql 核对 8.0.49 使用六参数构造，8.0.58、66、68、72、74、76、77、78、80、81 使用八参数构造。第八个参数按签名创建空标签扩展。8.0.81 自动同意沿用原生同意页的 `Contact_User`、`Verify_ticket`、`Contact_Scene` 和 `room_name`。返回成功表示已提交到微信网络队列。
 
 添加群成员使用微信原生 `NetSceneAddChatRoomMember`，请求 URI 为 `/cgi-bin/micromsg-bin/addchatroommember`，type 为 `120`，funcId/route 分别为 `36/1000000036`。已用 DexClub 确认 8.0.49 和 8.0.74 的构造均为 `String,List,String,Object`；运行时按字符串锚点解析类，不写死混淆类名。
 
@@ -542,7 +544,7 @@ WeChatApis.message().conversations().deleteConversation(talker);
 
 `WeChatApis.runtime().database()`
 
-微信数据库 API。提供 `rawQuery/query/queryFirstString/insert/update/delete` 基础 CRUD 能力，其中写操作通过参数签名定位当前微信 SqliteDB wrapper 的原生方法。常规业务优先只用查询封装；确实需要调用微信原生 storage 方法时，应先用 DexKit 精确定位目标 `Method`，再通过 `storageObjectForMethod(method)` 从 CoreStorage 对象图找到真实实例，不要在业务功能里重复遍历微信 storage 字段。脚本插件通过 `getDatabaseApi()` 获取同一 API，R8 必须保留该类的方法名。修改已有消息正文可调用 `updateNativeMessageContent(msgId, content, nativeMessage)`：传入当前菜单或消息行已经持有的原生消息对象时会优先使用该对象，并按已确认的 `(long, MsgInfo) -> int` 签名调用原生 `MsgInfoStorage` 更新入口；该签名覆盖 8.0.58、8.0.66、8.0.68、8.0.72、8.0.74、8.0.76，8.0.49 不匹配时返回 `false`，由调用方决定是否回退 SQL。
+微信数据库 API。提供 `rawQuery/query/queryFirstString/insert/update/delete` 基础 CRUD 能力，其中写操作通过参数签名定位当前微信 SqliteDB wrapper 的原生方法。常规业务优先只用查询封装；确实需要调用微信原生 storage 方法时，应先用 DexKit 精确定位目标 `Method`，再通过 `storageObjectForMethod(method)` 获取真实实例。对已定位的会话存储方法，优先从 MessengerFoundation 获取当前账号的实例。其他存储沿用 CoreStorage 对象图查找。脚本插件通过 `getDatabaseApi()` 获取同一 API，R8 必须保留该类的方法名。修改已有消息正文可调用 `updateNativeMessageContent(msgId, content, nativeMessage)`：传入当前菜单或消息行已经持有的原生消息对象时会优先使用该对象，并按已确认的 `(long, MsgInfo) -> int` 签名调用原生 `MsgInfoStorage` 更新入口；该签名覆盖 8.0.58、8.0.66、8.0.68、8.0.72、8.0.74、8.0.76，8.0.49 不匹配时返回 `false`，由调用方决定是否回退 SQL。
 
 ```java
 String value = WeChatApis.runtime().database().queryFirstString(sql, args, column);

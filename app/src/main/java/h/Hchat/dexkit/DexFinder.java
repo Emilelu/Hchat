@@ -226,6 +226,7 @@ public class DexFinder {
     public Class<?> configStorageClass;
     public Class<?> sqliteDbWrapperClass;
     public Method nativeMessageByIdMethod;
+    public volatile Method conversationStorageGetter;
     public Method conversationDeleteMethod;
     public Method messageClearByTalkerMethod;
     public Method messageClearBatchMethod;
@@ -2990,6 +2991,41 @@ public class DexFinder {
                 && (params[1] == long.class || params[1] == Long.class);
     }
 
+    // 由快捷已读的 WARMUP 任务传入 updateUnreadByTalker 的实际声明类。
+    public synchronized boolean resolveConversationStorageGetter(Class<?> storageClass) {
+        ensureSnapshotLoaded();
+        if (isConversationStorageGetter(conversationStorageGetter, storageClass)) return true;
+        if (storageClass == null || !storageClass.getName().startsWith("com.tencent.mm.storage.")) {
+            return false;
+        }
+        try {
+            FindMethod find = new FindMethod();
+            find.searchPackages("com.tencent.mm.plugin.messenger.foundation");
+            find.matcher(new MethodMatcher().paramCount(0).returnType(storageClass));
+            Method candidate = null;
+            for (MethodData data : dexKit.findMethod(find)) {
+                Method method = data.getMethodInstance(classLoader);
+                if (!isConversationStorageGetter(method, storageClass)) continue;
+                if (candidate != null && !candidate.equals(method)) return false;
+                candidate = method;
+            }
+            if (candidate == null) return false;
+            conversationStorageGetter = KavaReflector.accessible(candidate);
+            if (resolvedAll) saveCache();
+            return true;
+        } catch (Throwable e) {
+            HLog.e(TAG + " 定位会话存储入口失败: " + storageClass.getName()
+                    + " key=" + shortKey(runtimeCacheKey), e);
+            return false;
+        }
+    }
+
+    private boolean isConversationStorageGetter(Method method, Class<?> storageClass) {
+        return method != null && !KavaReflector.isStatic(method)
+                && method.getParameterTypes().length == 0 && method.getReturnType() == storageClass
+                && method.getDeclaringClass().getName().startsWith("com.tencent.mm.plugin.messenger.foundation.");
+    }
+
     public void resolveConversationDeleteApi() {
         if (ensureSnapshotLoaded()) return;
         try {
@@ -4254,6 +4290,7 @@ public class DexFinder {
             configStorageClass = loadClass("configStorageClass");
             sqliteDbWrapperClass = loadClass("sqliteDbWrapperClass");
             nativeMessageByIdMethod = loadMethod("nativeMessageByIdMethod");
+            conversationStorageGetter = loadMethod("conversationStorageGetter");
             conversationDeleteMethod = loadMethod("conversationDeleteMethod");
             messageClearByTalkerMethod = loadMethod("messageClearByTalkerMethod");
             messageClearBatchMethod = loadMethod("messageClearBatchMethod");
@@ -5512,6 +5549,7 @@ public class DexFinder {
             putClass(editor, "sqliteDbWrapperClass", sqliteDbWrapperClass);
             putMethod(editor, "nativeMessageByIdMethod", nativeMessageByIdMethod);
             putMethod(editor, "coreStorageGetter", coreStorageGetter);
+            putMethod(editor, "conversationStorageGetter", conversationStorageGetter);
             putMethod(editor, "conversationDeleteMethod", conversationDeleteMethod);
             putMethod(editor, "messageClearByTalkerMethod", messageClearByTalkerMethod);
             putMethod(editor, "messageClearBatchMethod", messageClearBatchMethod);
