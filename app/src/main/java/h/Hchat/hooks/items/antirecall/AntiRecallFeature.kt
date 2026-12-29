@@ -11,6 +11,7 @@ import h.Hchat.hooks.core.BaseFeature
 import h.Hchat.hooks.core.DexInstallScheduler
 import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.core.HookRegistry
+import h.Hchat.hooks.items.messageblock.MessageBlockRuntime
 import h.Hchat.preferences.HchatStorage
 import h.Hchat.utils.KavaReflector
 import java.lang.reflect.Field
@@ -88,13 +89,14 @@ class AntiRecallFeature : BaseFeature() {
                         val payloadInfo = parseRevokePayload(talker, xmlSvrId, payload, replaceMsg)
                         val svrId = xmlSvrId.takeIf { it > 0L } ?: payloadInfo?.originSvrId ?: 0L
                         val recalledInfo = resolveRecalledInfo(talker, svrId, payloadInfo)
-                        publishRecallEvent(context, talker, svrId, recalledInfo)
+                        val hidden = MessageBlockRuntime.isHidden(talker, svrId, recalledInfo?.message?.msgId ?: 0L)
+                        if (!hidden) publishRecallEvent(context, talker, svrId, recalledInfo)
                         if (!isAntiRecallEnabled(context)) {
                             return@intercept chain.proceed()
                         }
                         val handledKey = cacheKey(talker, svrId)
                         if (!isHandled(handledKey)) {
-                            if (!handleRecall(context, talker, svrId, recalledInfo, recallTime)) {
+                            if (!handleRecall(context, talker, svrId, recalledInfo, recallTime, hidden)) {
                                 return@intercept chain.proceed()
                             }
                             markHandled(handledKey)
@@ -149,12 +151,13 @@ class AntiRecallFeature : BaseFeature() {
         talker: String,
         svrId: Long,
         recalledInfo: WeChatRecalledMessage?,
-        recallTime: Long
+        recallTime: Long,
+        hidden: Boolean
     ): Boolean {
         val selfRecall = isSelfRecall(recalledInfo)
         if (selfRecall && !keepSelfRecallEnabled(context)) return false
         if (selfRecall) markSelfRecallMessage(recalledInfo)
-        if (showNoticeEnabled(context)) {
+        if (!hidden && showNoticeEnabled(context)) {
             insertLocalNotice(context, talker, svrId, recalledInfo, recallTime, selfRecall)
         }
         return true

@@ -33,6 +33,7 @@ import h.Hchat.hooks.core.HookRegistry
 import h.Hchat.hooks.items.atallnotify.AtAllNotificationBlockRuntime
 import h.Hchat.hooks.items.atallnotify.AtAllNotificationBlockSettings
 import h.Hchat.hooks.items.customfriendavatar.CustomFriendAvatarSettings
+import h.Hchat.hooks.items.messageblock.MessageBlockRuntime
 import h.Hchat.hooks.items.notification.NotificationAvatarLoader
 import h.Hchat.hooks.items.notification.NotificationNameResolver
 import h.Hchat.hooks.items.quickread.QuickMarkReadRuntime
@@ -136,6 +137,8 @@ object CustomNotificationRuntime {
         if (message.outgoing || message.isSend()) return
         val talker = message.talker.ifBlank { message.getTalker() }
         if (talker.isBlank()) return
+        val msgSvrId = message.message?.msgSvrId ?: 0L
+        if (MessageBlockRuntime.shouldSuppress(talker, msgSvrId, message.getMsgId())) return
         if (isFriendRequestMessage(message)) return
         val rule = settings.effectiveRule(talker) ?: return
         if (!rule.enabled || rule.mode == CustomNotificationSettings.MODE_DND) return
@@ -145,7 +148,6 @@ object CustomNotificationRuntime {
         if (rule.group && rule.blockAtAll && AtAllNotificationBlockRuntime.isAtAllMessage(message, talker)) return
         if (rule.group && rule.blockAtMe && message.isAtMe) return
         val observedAt = SystemClock.elapsedRealtime()
-        val msgSvrId = message.message?.msgSvrId ?: 0L
 
         mainHandler.postDelayed({
             if (isHandledByNative(talker, msgSvrId, observedAt)) return@postDelayed
@@ -165,6 +167,11 @@ object CustomNotificationRuntime {
     private fun installNotificationHooks(context: FeatureContext) {
         methodCachePrefs = DexMethodCache.prefs(context.hostContext(), CACHE_PREFS)
         installNativeForegroundFeedbackGuard(context)
+        DexInstallScheduler.schedule("custom_notification.message_block", "屏蔽消息通知") {
+            val owners = nativeForegroundProcessors(context).map { it.declaringClass }.distinct()
+            val results = owners.map(::installNativeMessageBlockGuard)
+            results.isNotEmpty() && results.all { it }
+        }
         installNativeNotificationCleanupGuard(context)
         if (!installNativeNotificationPayloadHook(context, allowDexSearch = false)) {
             DexInstallScheduler.schedule("custom_notification.builder", "微信通知详情") {
@@ -184,6 +191,10 @@ object CustomNotificationRuntime {
                     val msgSvrId = notification.extras?.getLong(EXTRA_NATIVE_MSG_SVR_ID, 0L) ?: 0L
                     if (hchatNotification) return
                     if (talker.isBlank()) return
+                    if (msgSvrId > 0L && MessageBlockRuntime.shouldSuppress(talker, msgSvrId, 0L)) {
+                        param.result = null
+                        return
+                    }
                     if (AtAllNotificationBlockRuntime.shouldSuppress(
                             hostContext,
                             talker,
@@ -228,13 +239,60 @@ object CustomNotificationRuntime {
         }
     }
 
-    private fun installNativeForegroundFeedbackGuard(context: FeatureContext) {
-        val processors = locateNativeNotificationMethods(
+    private fun nativeForegroundProcessors(context: FeatureContext): List<Method> {
+        return locateNativeNotificationMethods(
             context,
             CACHE_NATIVE_FOREGROUND_PROCESSOR,
             NATIVE_FOREGROUND_PROCESSOR_ANCHOR,
             ::isNativeForegroundProcessor
         )
+    }
+
+    private fun installNativeMessageBlockGuard(owner: Class<*>): Boolean {
+        // notifyFirst 会先覆盖延迟通知共用的消息对象。进入处理器前过滤，避免同群下一条消息串用 ID。
+        val candidates = KavaReflector.declaredMethods(owner).filter {
+            it.returnType == Void.TYPE && it.parameterTypes.size == 1 &&
+                !KavaReflector.isStatic(it) && !KavaReflector.isAbstract(it)
+        }
+        val first = candidates.singleOrNull {
+            it.parameterTypes[0].name.startsWith("com.tencent.mm.storage.")
+        }
+        val batch = candidates.singleOrNull { it.parameterTypes[0] == List::class.java }
+        val messageType = first?.parameterTypes?.first()
+        val talkerField = KavaReflector.findFieldRecursive(messageType, "field_talker")
+        val serverField = KavaReflector.findFieldRecursive(messageType, "field_msgSvrId")
+        val localField = KavaReflector.findFieldRecursive(messageType, "field_msgId")
+        if (first == null || batch == null || messageType == null ||
+            talkerField?.type != String::class.java || serverField?.type != java.lang.Long.TYPE ||
+            localField?.type != java.lang.Long.TYPE
+        ) {
+            HLog.e("$TAG 屏蔽消息通知入口校验失败 微信=${WeChatApis.version()?.versionName()} 类=${owner.name} 候选=$candidates")
+            return false
+        }
+        fun blocked(message: Any?): Boolean {
+            if (!messageType.isInstance(message)) return false
+            val talker = KavaReflector.readField(talkerField, message) as? String ?: return false
+            val serverId = KavaReflector.readField(serverField, message) as? Long ?: 0L
+            val localId = KavaReflector.readField(localField, message) as? Long ?: 0L
+            return MessageBlockRuntime.shouldSuppress(talker, serverId, localId)
+        }
+        HookRegistry.get().intercept(first, "custom_notification.block_first") { chain ->
+            if (MessageBlockRuntime.hasSuppressed() && blocked(chain.getArg(0))) null else chain.proceed()
+        }
+        HookRegistry.get().intercept(batch, "custom_notification.block_batch") { chain ->
+            val messages = chain.getArg(0) as? List<*> ?: return@intercept chain.proceed()
+            if (!MessageBlockRuntime.hasSuppressed()) return@intercept chain.proceed()
+            val firstBlocked = messages.indexOfFirst(::blocked)
+            if (firstBlocked < 0) return@intercept chain.proceed()
+            val visible = ArrayList(messages.subList(0, firstBlocked))
+            messages.subList(firstBlocked + 1, messages.size).filterNotTo(visible, ::blocked)
+            if (visible.isEmpty()) null else chain.proceed(arrayOf(visible))
+        }
+        return true
+    }
+
+    private fun installNativeForegroundFeedbackGuard(context: FeatureContext) {
+        val processors = nativeForegroundProcessors(context)
         val soundPlayers = locateNativeNotificationMethods(
             context,
             CACHE_NATIVE_SOUND_PLAYER,
@@ -704,23 +762,18 @@ object CustomNotificationRuntime {
         val customNotificationEnabled = settings.isEnabled()
         val customAvatarEnabled = CustomFriendAvatarSettings.notificationsEnabled(context)
         val blockAtAllEnabled = AtAllNotificationBlockSettings.isEnabled(context)
-        if (!customNotificationEnabled && !customAvatarEnabled && !blockAtAllEnabled) return
+        val needsMessageIdentity = customNotificationEnabled || blockAtAllEnabled || MessageBlockRuntime.hasSuppressed()
+        if (!needsMessageIdentity && !customAvatarEnabled) return
         val talker = readFirstStringField(item, "h", "userName", "username", "talker", "talkerUserName")
         val notification = readFirstNotification(item, "f", "notification", "mNotification")
-        val needsMessageIdentity = customNotificationEnabled || blockAtAllEnabled
         val msgSvrId = if (needsMessageIdentity) readFirstLongField(item, "i", "msgId") else 0L
         if (talker.isBlank() || notification == null) return
         if (notification.extras == null) notification.extras = Bundle()
-        if (customNotificationEnabled || customAvatarEnabled || blockAtAllEnabled) {
-            notification.extras.putString(EXTRA_TALKER, talker)
-        }
-        if (needsMessageIdentity) {
-            if (msgSvrId > 0L) notification.extras.putLong(EXTRA_NATIVE_MSG_SVR_ID, msgSvrId)
-        }
+        notification.extras.putString(EXTRA_TALKER, talker)
+        if (msgSvrId > 0L) notification.extras.putLong(EXTRA_NATIVE_MSG_SVR_ID, msgSvrId)
         if (!customNotificationEnabled) return
         val rule = settings.effectiveRule(talker) ?: return
         if (!rule.enabled) return
-        notification.extras.putString(EXTRA_TALKER, talker)
         val unreadCount = readFirstIntField(item, "m", "j")
         if (unreadCount > 0) notification.extras.putInt(EXTRA_UNREAD_COUNT, unreadCount)
     }

@@ -4,6 +4,8 @@ import h.Hchat.hooks.core.MethodHook;
 import android.text.TextUtils;
 
 import h.Hchat.dexkit.DexFinder;
+import h.Hchat.hooks.api.core.WeChatApis;
+import h.Hchat.hooks.api.message.WeChatMessageEventApi;
 import h.Hchat.hooks.core.HookRegistry;
 import h.Hchat.hooks.items.payment.core.RedPacketSettings;
 import h.Hchat.utils.KavaReflector;
@@ -99,6 +101,8 @@ public class RedPacketMessageHook {
         try {
             String content = RedPacketReflector.findAddMsgContent(addMsg);
             if (TextUtils.isEmpty(content) || !content.contains("<wcpayinfo>")) return;
+            WeChatMessageEventApi events = WeChatApis.messageEvents();
+            if (events != null && events.isBlockedAddMsg(addMsg)) return;
 
             String xml = content;
             int index = content.indexOf(":\n");
