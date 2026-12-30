@@ -223,6 +223,9 @@ import h.Hchat.hooks.items.autoreply.AutoReplyRule
 import h.Hchat.hooks.items.autoreply.AutoReplyRuntime
 import h.Hchat.hooks.items.autoreply.AutoReplySettings
 import h.Hchat.hooks.items.autoreply.AutoReplyStep
+import h.Hchat.hooks.items.autoreply.FriendActionMode
+import h.Hchat.hooks.items.autoreply.FriendFlow
+import h.Hchat.hooks.items.autoreply.FriendRequestSettingsProvider
 import h.Hchat.hooks.items.autoreply.XiaozhiMcpStatus
 import h.Hchat.hooks.items.autoreply.AutoReplyXiaozhiConfig
 import h.Hchat.hooks.items.autoreply.AutoReplyZhiliaConfig
@@ -3843,7 +3846,12 @@ internal fun featureSubSearchTerms(featureId: String): List<String> {
             "自动回复规则", "群聊回复规则", "私聊回复规则", "AI 配置", "任意消息", "关键词", "正则", "艾特我", "@我", "艾特全体", "@所有人", "回复步骤", "延迟回复",
             "回复冷却时间", "冷却秒数", "最大回复次数",
             "小智", "小智AI", "小智回复", "小智语音", "小智语音回复", "小智文字回复", "唤醒词", "语音输入", "TTS",
-            "上下文", "固定ID", "清空上下文", "智谱", "模型", "Agent", "角色", "语音角色", "好友自动化", "新好友打招呼"
+            "上下文", "固定ID", "清空上下文", "智谱", "模型", "Agent", "角色", "语音角色"
+        )
+        FriendRequestSettingsProvider.ID -> listOf(
+            "收到申请", "好友请求处理", "新的朋友", "手动通过", "自动通过好友请求", "自动同意好友申请", "自动同意好友请求",
+            "对方通过后", "通过后欢迎语", "自动发送欢迎语", "通过好友后自动发送消息", "新好友打招呼", "好友自动化",
+            "手动确认", "好友标签", "添加标签", "自动打标签", "自动备注"
         )
         AutoMessageForwardFeature.ID -> listOf(
             "消息自动转发", "自动转发消息", "转发规则", "监听会话", "转发到", "好友", "群聊", "公众号",
@@ -4255,20 +4263,6 @@ internal enum class CustomNotificationDefaultKind {
     OFFICIAL
 }
 
-internal data class AutoReplyFriendAutomationKeys(
-    val labelNewFriendEnable: String,
-    val labelDateEnable: String,
-    val labelDateFormat: String,
-    val labelExistingEnable: String,
-    val labelSelectedNames: String,
-    val remarkNewFriendEnable: String,
-    val remarkNicknameSuffixEnable: String,
-    val remarkDateEnable: String,
-    val remarkDateFormat: String,
-    val remarkCustomEnable: String,
-    val remarkCustomText: String
-)
-
 internal sealed class AutoReplyEditorRoute {
     object Main : AutoReplyEditorRoute()
     data class OptionPicker(val request: OptionPickerRequest) : AutoReplyEditorRoute()
@@ -4400,15 +4394,9 @@ internal fun TextSpeechRoute.depth(): Int = when (this) {
 }
 
 internal fun autoReplyRouteDepth(route: String): Int = when (route) {
-    "main" -> 0
-    "rules",
-    "autoAccept",
-    "greetAccepted",
-    "ai" -> 1
-    "ruleEditor",
-    "steps",
-    "autoAcceptLabels",
-    "greetAcceptedLabels" -> 2
+    "rules", "ai" -> 1
+    "ruleEditor" -> 2
+    "steps" -> 3
     else -> 0
 }
 
@@ -4707,6 +4695,7 @@ internal fun FeatureSettingsPage(
         )
         QuickMarkReadFeature.ID -> QuickMarkReadMiuixPage(context, provider, onBack)
         AutoReplyFeature.ID -> AutoReplyMiuixPage(context, provider, onBack)
+        FriendRequestSettingsProvider.ID -> FriendRequestMiuixPage(context, provider, onBack)
         AutoMessageForwardFeature.ID -> AutoMessageForwardMiuixPage(context, provider, onBack)
         ConversationGroupFeature.ID -> ConversationGroupMiuixPage(context, provider, onBack)
         ConversationTabsFeature.ID -> ConversationTabsMiuixPage(context, onBack)
@@ -10991,7 +10980,7 @@ internal fun AutoReplyMiuixPage(
     var route by remember { mutableStateOf("main") }
     var editingRuleId by remember { mutableStateOf<String?>(null) }
     var editingRuleDraft by remember { mutableStateOf<AutoReplyRule?>(null) }
-    var editingSteps by remember { mutableStateOf<Pair<String, List<AutoReplyStep>>?>(null) }
+    var editingSteps by remember { mutableStateOf<List<AutoReplyStep>?>(null) }
     val scopes = remember {
         listOf(
             AutoReplySettings.TARGET_ALL,
@@ -11009,47 +10998,12 @@ internal fun AutoReplyMiuixPage(
     val ruleEditorTabs = remember(editingRuleId) {
         SettingsTabsState(listOf("基础设置", "生效范围", "触发方式", "回复"))
     }
-    val autoAcceptLabelListState = rememberLazyListState()
-    val greetAcceptedLabelListState = rememberLazyListState()
-    val autoAcceptAutomationKeys = remember {
-        AutoReplyFriendAutomationKeys(
-            AutoReplySettings.KEY_AUTO_ACCEPT_LABEL_NEW_FRIEND_ENABLE,
-            AutoReplySettings.KEY_AUTO_ACCEPT_LABEL_DATE_ENABLE,
-            AutoReplySettings.KEY_AUTO_ACCEPT_LABEL_DATE_FORMAT,
-            AutoReplySettings.KEY_AUTO_ACCEPT_LABEL_EXISTING_ENABLE,
-            AutoReplySettings.KEY_AUTO_ACCEPT_LABEL_SELECTED_NAMES,
-            AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_NEW_FRIEND_ENABLE,
-            AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_NICKNAME_SUFFIX_ENABLE,
-            AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_DATE_ENABLE,
-            AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_DATE_FORMAT,
-            AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_CUSTOM_ENABLE,
-            AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_CUSTOM_TEXT
-        )
-    }
-    val greetAcceptedAutomationKeys = remember {
-        AutoReplyFriendAutomationKeys(
-            AutoReplySettings.KEY_GREET_ACCEPTED_LABEL_NEW_FRIEND_ENABLE,
-            AutoReplySettings.KEY_GREET_ACCEPTED_LABEL_DATE_ENABLE,
-            AutoReplySettings.KEY_GREET_ACCEPTED_LABEL_DATE_FORMAT,
-            AutoReplySettings.KEY_GREET_ACCEPTED_LABEL_EXISTING_ENABLE,
-            AutoReplySettings.KEY_GREET_ACCEPTED_LABEL_SELECTED_NAMES,
-            AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_NEW_FRIEND_ENABLE,
-            AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_NICKNAME_SUFFIX_ENABLE,
-            AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_DATE_ENABLE,
-            AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_DATE_FORMAT,
-            AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_CUSTOM_ENABLE,
-            AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_CUSTOM_TEXT
-        )
-    }
 
     fun saveRules(next: List<AutoReplyRule>) {
         rules = next
         settings.saveRules(next)
     }
 
-    val friendDrafts = rememberSaveableStateHolder()
-    val autoAcceptTabs = rememberSettingsTabs("回复设置", "自动标签", "自动备注")
-    val greetAcceptedTabs = rememberSettingsTabs("回复设置", "自动标签", "自动备注")
     val autoReplyRoute = if (editingSteps != null) "steps" else route
     SettingsRouteTransition(
         targetState = autoReplyRoute,
@@ -11057,33 +11011,24 @@ internal fun AutoReplyMiuixPage(
         depthOf = { autoReplyRouteDepth(it) }
     ) { currentRoute ->
         when (currentRoute) {
-            "steps" -> {
-                val request = editingSteps ?: return@SettingsRouteTransition
-            AutoReplyStepsPage(
-                title = request.first,
-                initialSteps = request.second,
-                onBack = { editingSteps = null },
-                onSave = { steps ->
-                    when (route) {
-                        "autoAccept" -> settings.saveAutoAcceptSteps(steps)
-                        "greetAccepted" -> settings.saveGreetAcceptedSteps(steps)
-                        else -> {
-                            val id = editingRuleId
-                            if (id != null) {
-                                val updated = (editingRuleDraft ?: rules.firstOrNull { it.id == id })
-                                    ?.copy(steps = steps)
-                                if (updated != null) {
-                                    editingRuleDraft = updated
-                                    saveRules(rules.map { if (it.id == id) updated else it })
-                                }
-                            }
-                        }
+        "steps" -> AutoReplyStepsPage(
+            title = "规则回复",
+            initialSteps = editingSteps ?: return@SettingsRouteTransition,
+            onBack = { editingSteps = null },
+            onSave = { steps ->
+                val id = editingRuleId
+                if (id != null) {
+                    val updated = (editingRuleDraft ?: rules.firstOrNull { it.id == id })
+                        ?.copy(steps = steps)
+                    if (updated != null) {
+                        editingRuleDraft = updated
+                        saveRules(rules.map { if (it.id == id) updated else it })
                     }
-                    Toast.makeText(context, "回复步骤已保存", Toast.LENGTH_SHORT).show()
-                    editingSteps = null
                 }
-            )
+                Toast.makeText(context, "回复步骤已保存", Toast.LENGTH_SHORT).show()
+                editingSteps = null
             }
+        )
         "rules" -> AutoReplyRuleListPage(
             tabs = ruleTabs,
             rules = rules.filter { ruleScope == AutoReplySettings.TARGET_ALL || it.targetMode == ruleScope },
@@ -11142,65 +11087,11 @@ internal fun AutoReplyMiuixPage(
                     onDraftChange = { editingRuleDraft = it },
                     onEditSteps = { draft ->
                         editingRuleDraft = draft
-                        editingSteps = "规则回复" to draft.steps
+                        editingSteps = draft.steps
                     }
                 )
             }
         }
-        "autoAccept" -> friendDrafts.SaveableStateProvider(currentRoute) {
-            AutoReplyFriendPage(
-                context = context,
-                title = "好友请求处理",
-                sp = sp,
-                enabledKey = AutoReplySettings.KEY_AUTO_ACCEPT_ENABLE,
-                delayKey = AutoReplySettings.KEY_AUTO_ACCEPT_DELAY_MS,
-                tagEnabledKey = AutoReplySettings.KEY_AUTO_ACCEPT_TAG_ENABLE,
-                tagNameKey = AutoReplySettings.KEY_AUTO_ACCEPT_TAG_NAME,
-                steps = settings.autoAcceptSteps(),
-                tabs = autoAcceptTabs,
-                onBack = {
-                    friendDrafts.removeState(currentRoute)
-                    route = "main"
-                },
-                automationKeys = autoAcceptAutomationKeys,
-                onSelectLabels = { route = "autoAcceptLabels" },
-                onEditSteps = { editingSteps = "好友请求回复" to settings.autoAcceptSteps() }
-            )
-        }
-        "autoAcceptLabels" -> AutoReplyLabelPickerPage(
-            context = context,
-            sp = sp,
-            selectedKey = AutoReplySettings.KEY_AUTO_ACCEPT_LABEL_SELECTED_NAMES,
-            listState = autoAcceptLabelListState,
-            onBack = { route = "autoAccept" }
-        )
-        "greetAccepted" -> friendDrafts.SaveableStateProvider(currentRoute) {
-            AutoReplyFriendPage(
-                context = context,
-                title = "通过后欢迎语",
-                sp = sp,
-                enabledKey = AutoReplySettings.KEY_GREET_ACCEPTED_ENABLE,
-                delayKey = AutoReplySettings.KEY_GREET_ACCEPTED_DELAY_MS,
-                tagEnabledKey = AutoReplySettings.KEY_GREET_ACCEPTED_TAG_ENABLE,
-                tagNameKey = AutoReplySettings.KEY_GREET_ACCEPTED_TAG_NAME,
-                steps = settings.greetAcceptedSteps(),
-                tabs = greetAcceptedTabs,
-                onBack = {
-                    friendDrafts.removeState(currentRoute)
-                    route = "main"
-                },
-                automationKeys = greetAcceptedAutomationKeys,
-                onSelectLabels = { route = "greetAcceptedLabels" },
-                onEditSteps = { editingSteps = "通过后欢迎语" to settings.greetAcceptedSteps() }
-            )
-        }
-        "greetAcceptedLabels" -> AutoReplyLabelPickerPage(
-            context = context,
-            sp = sp,
-            selectedKey = AutoReplySettings.KEY_GREET_ACCEPTED_LABEL_SELECTED_NAMES,
-            listState = greetAcceptedLabelListState,
-            onBack = { route = "greetAccepted" }
-        )
         "ai" -> AutoReplyAiPage(context, sp, onBack = { route = "main" })
         else -> AutoReplyMainPage(
             provider = provider,
@@ -11208,10 +11099,71 @@ internal fun AutoReplyMiuixPage(
             rules = rules,
             onBack = onBack,
             onOpenRules = { route = "rules" },
-            onOpenAutoAccept = { route = "autoAccept" },
-            onOpenGreetAccepted = { route = "greetAccepted" },
             onOpenAi = { route = "ai" }
         )
+        }
+    }
+}
+
+private enum class FriendRequestRoute { SETTINGS, LABELS, STEPS }
+
+@Composable
+internal fun FriendRequestMiuixPage(
+    context: Context,
+    provider: FeatureSettingsProvider,
+    onBack: () -> Unit
+) {
+    val settings = remember { AutoReplySettings(context) }
+    val sp = remember { HchatStorage.preferences(context, AutoReplySettings.PREFS_NAME) }
+    val tabs = rememberSettingsTabs("收到申请", "对方通过后")
+    val drafts = rememberSaveableStateHolder()
+    val labelLists = remember { FriendFlow.entries.associateWith { LazyListState() } }
+    val flow = if (tabs.selectedIndex == 0) FriendFlow.INCOMING else FriendFlow.OUTGOING
+    var steps by remember(flow) {
+        mutableStateOf(if (flow == FriendFlow.INCOMING) settings.autoAcceptSteps() else settings.greetAcceptedSteps())
+    }
+    var route by remember { mutableStateOf(FriendRequestRoute.SETTINGS) }
+    SettingsRouteTransition(
+        targetState = route,
+        label = "FriendRequestRoute",
+        depthOf = { if (it == FriendRequestRoute.SETTINGS) 0 else 1 }
+    ) { current ->
+        when (current) {
+            FriendRequestRoute.SETTINGS -> drafts.SaveableStateProvider(flow.name) {
+                FriendRequestForm(
+                    context = context,
+                    title = provider.title(),
+                    sp = sp,
+                    settings = settings,
+                    flow = flow,
+                    steps = steps,
+                    tabs = tabs,
+                    onBack = onBack,
+                    onSelectLabels = { route = FriendRequestRoute.LABELS },
+                    onEditSteps = { route = FriendRequestRoute.STEPS }
+                )
+            }
+            FriendRequestRoute.LABELS -> AutoReplyLabelPickerPage(
+                context = context,
+                sp = sp,
+                selectedKey = flow.labelSelectedNames,
+                listState = labelLists.getValue(flow),
+                onBack = { route = FriendRequestRoute.SETTINGS }
+            )
+            FriendRequestRoute.STEPS -> AutoReplyStepsPage(
+                title = if (flow == FriendFlow.INCOMING) "通过好友后的欢迎语" else "对方通过后的欢迎语",
+                initialSteps = steps,
+                onBack = { route = FriendRequestRoute.SETTINGS },
+                onSave = { updated ->
+                    when (flow) {
+                        FriendFlow.INCOMING -> settings.saveAutoAcceptSteps(updated)
+                        FriendFlow.OUTGOING -> settings.saveGreetAcceptedSteps(updated)
+                    }
+                    steps = updated
+                    Toast.makeText(context, "欢迎语已保存", Toast.LENGTH_SHORT).show()
+                    route = FriendRequestRoute.SETTINGS
+                }
+            )
         }
     }
 }
@@ -11893,8 +11845,6 @@ internal fun AutoReplyMainPage(
     rules: List<AutoReplyRule>,
     onBack: () -> Unit,
     onOpenRules: () -> Unit,
-    onOpenAutoAccept: () -> Unit,
-    onOpenGreetAccepted: () -> Unit,
     onOpenAi: () -> Unit
 ) {
     var excludedTalkersEnabled by remember {
@@ -11937,10 +11887,6 @@ internal fun AutoReplyMainPage(
                     }
                     InsetDivider()
                     ActionRow("回复规则", if (rules.isEmpty()) "暂无规则" else "${rules.size} 条规则，${rules.count { it.enabled }} 条启用", onOpenRules)
-                    InsetDivider()
-                    ActionRow("好友请求处理", "自动同意好友申请并按步骤发送欢迎内容", onOpenAutoAccept)
-                    InsetDivider()
-                    ActionRow("通过后欢迎语", "对方通过你的好友请求后发送欢迎内容", onOpenGreetAccepted)
                     InsetDivider()
                     ActionRow("AI 配置", "配置小智AI和智聊AI，多智聊模型可切换", onOpenAi)
                 }
@@ -12364,63 +12310,60 @@ internal fun AutoReplyRuleEditorContent(
 }
 
 @Composable
-internal fun AutoReplyFriendPage(
+private fun FriendRequestForm(
     context: Context,
     title: String,
     sp: SharedPreferences,
-    enabledKey: String,
-    delayKey: String,
-    tagEnabledKey: String,
-    tagNameKey: String,
+    settings: AutoReplySettings,
+    flow: FriendFlow,
     steps: List<AutoReplyStep>,
     tabs: SettingsTabsState,
     onBack: () -> Unit,
-    automationKeys: AutoReplyFriendAutomationKeys?,
-    onSelectLabels: (() -> Unit)?,
+    onSelectLabels: () -> Unit,
     onEditSteps: () -> Unit
 ) {
-    var delayMs by rememberSaveable { mutableStateOf(sp.getLong(delayKey, 2000L).coerceAtLeast(0L).toString()) }
-    var tagName by rememberSaveable { mutableStateOf(sp.getString(tagNameKey, "") ?: "") }
+    var flowEnabled by remember { mutableStateOf(settings.isFriendFlowEnabled(flow)) }
+    var welcomeMode by remember { mutableStateOf(settings.friendWelcomeMode(flow)) }
+    var labelMode by remember { mutableStateOf(settings.friendLabelMode(flow)) }
+    var delayMs by rememberSaveable { mutableStateOf(sp.getLong(flow.delayMs, 2000L).coerceAtLeast(0L).toString()) }
     var labelDateFormat by rememberSaveable {
-        mutableStateOf(sp.getString(automationKeys?.labelDateFormat ?: "", "yyyy-MM-dd") ?: "yyyy-MM-dd")
+        mutableStateOf(sp.getString(flow.labelDateFormat, "yyyy-MM-dd") ?: "yyyy-MM-dd")
     }
-    val selectedLabelNames = sp.getString(automationKeys?.labelSelectedNames ?: "", "") ?: ""
+    val selectedLabelNames = sp.getString(flow.labelSelectedNames, "").orEmpty()
     var remarkDateFormat by rememberSaveable {
-        mutableStateOf(sp.getString(automationKeys?.remarkDateFormat ?: "", "yyMMdd") ?: "yyMMdd")
+        mutableStateOf(sp.getString(flow.remarkDateFormat, "yyMMdd") ?: "yyMMdd")
     }
     var remarkCustomText by rememberSaveable {
-        mutableStateOf(sp.getString(automationKeys?.remarkCustomText ?: "", "") ?: "")
+        mutableStateOf(sp.getString(flow.remarkCustomText, "").orEmpty())
     }
-    var labelDateEnabled by remember { mutableStateOf(automationKeys?.let { sp.getBoolean(it.labelDateEnable, false) } ?: false) }
-    var labelExistingEnabled by remember { mutableStateOf(automationKeys?.let { sp.getBoolean(it.labelExistingEnable, false) } ?: false) }
-    var remarkDateEnabled by remember { mutableStateOf(automationKeys?.let { sp.getBoolean(it.remarkDateEnable, false) } ?: false) }
-    var remarkCustomEnabled by remember { mutableStateOf(automationKeys?.let { sp.getBoolean(it.remarkCustomEnable, false) } ?: false) }
-    var tagEnabled by remember { mutableStateOf(sp.getBoolean(tagEnabledKey, false)) }
+    var labelDateEnabled by remember { mutableStateOf(sp.getBoolean(flow.labelDateEnable, false)) }
+    var labelExistingEnabled by remember { mutableStateOf(sp.getBoolean(flow.labelExistingEnable, false)) }
+    var remarkDateEnabled by remember { mutableStateOf(sp.getBoolean(flow.remarkDateEnable, false)) }
+    var remarkCustomEnabled by remember { mutableStateOf(sp.getBoolean(flow.remarkCustomEnable, false)) }
     val scrollBehavior = MiuixScrollBehavior()
     PageScaffold(
         title = title,
         largeTitle = title,
         scrollBehavior = scrollBehavior,
         bottomBar = {
-            BottomActionBar(
-                primaryText = "保存",
-                onPrimaryClick = {
-                    sp.edit()
-                        .putLong(delayKey, delayMs.toLongOrNull()?.coerceIn(0L, 600000L) ?: 0L)
-                        .putString(tagNameKey, tagName.trim())
-                        .also { editor ->
-                            automationKeys?.let { keys ->
-                                editor.putString(keys.labelDateFormat, labelDateFormat.trim().ifBlank { "yyyy-MM-dd" })
-                                editor.putString(keys.remarkDateFormat, remarkDateFormat.trim().ifBlank { "yyMMdd" })
-                                editor.putString(keys.remarkCustomText, remarkCustomText.trim())
-                            }
-                        }
-                        .apply()
-                    Toast.makeText(context, "设置已保存", Toast.LENGTH_SHORT).show()
-                },
-                secondaryText = "返回",
-                onSecondaryClick = onBack
-            )
+            if (flowEnabled) {
+                BottomActionBar(
+                    primaryText = "保存当前页",
+                    onPrimaryClick = {
+                        sp.edit()
+                            .putLong(flow.delayMs, delayMs.toLongOrNull()?.coerceIn(0L, 600000L) ?: 0L)
+                            .putString(flow.labelDateFormat, labelDateFormat.trim().ifBlank { "yyyy-MM-dd" })
+                            .putString(flow.remarkDateFormat, remarkDateFormat.trim().ifBlank { "yyMMdd" })
+                            .putString(flow.remarkCustomText, remarkCustomText.trim())
+                            .apply()
+                        Toast.makeText(context, "设置已保存", Toast.LENGTH_SHORT).show()
+                    },
+                    secondaryText = "返回",
+                    onSecondaryClick = onBack
+                )
+            } else {
+                BottomActionBar("返回", onBack)
+            }
         }
     ) { padding ->
         SettingsTabColumn(
@@ -12430,70 +12373,150 @@ internal fun AutoReplyFriendPage(
         ) {
             item {
                 SettingsCard {
-                    if (tabs.selectedIndex == 0) {
-                        SwitchRow(sp, enabledKey, "启用", "开启后自动处理这个场景", false)
+                    if (flow == FriendFlow.INCOMING) {
+                        var requestMode by remember { mutableStateOf(settings.friendRequestMode()) }
+                        val requestChoices = listOf(
+                            PopupChoice("关闭", FriendActionMode.OFF.name),
+                            PopupChoice("手动通过", FriendActionMode.MANUAL.name),
+                            PopupChoice("自动通过", FriendActionMode.AUTO.name)
+                        )
+                        PopupChoiceRow(
+                            title = "好友通过方式",
+                            summary = when (requestMode) {
+                                FriendActionMode.OFF -> "关闭"
+                                FriendActionMode.MANUAL -> "在微信「新的朋友」中手动通过"
+                                FriendActionMode.AUTO -> "自动通过好友请求"
+                            },
+                            options = requestChoices,
+                            currentValue = requestMode.name,
+                            onValueChanged = {
+                                requestMode = FriendActionMode.valueOf(it)
+                                settings.setFriendRequestMode(requestMode)
+                                flowEnabled = settings.isFriendFlowEnabled(flow)
+                                welcomeMode = settings.friendWelcomeMode(flow)
+                                labelMode = settings.friendLabelMode(flow)
+                            }
+                        )
+                    } else {
+                        SwitchRow(flowEnabled, "启用通过后操作", "对方同意你的申请后，按以下设置处理") {
+                            settings.setGreetAcceptedEnabled(it)
+                            flowEnabled = it
+                            welcomeMode = settings.friendWelcomeMode(flow)
+                            labelMode = settings.friendLabelMode(flow)
+                        }
+                    }
+                    if (flowEnabled) {
                         InsetDivider()
-                        NumberInputRow("延迟发送", "单位 ms，通过好友后等待再发欢迎内容", delayMs) { delayMs = it }
+                        FriendActionModeRow("欢迎语", welcomeMode, "手动确认是否发送", "自动发送") {
+                            settings.setFriendWelcomeMode(flow, it)
+                            welcomeMode = it
+                        }
+                        if (welcomeMode != FriendActionMode.OFF) {
+                            InsetDivider()
+                            val manual = welcomeMode == FriendActionMode.MANUAL
+                            NumberInputRow(
+                                if (manual) "延迟确认" else "延迟发送",
+                                if (manual) "通过后等待多少毫秒再询问" else "通过后等待多少毫秒再发送",
+                                delayMs
+                            ) { delayMs = it }
+                            InsetDivider()
+                            ActionRow("回复步骤", describeAutoReplySteps(steps), onEditSteps)
+                        }
+                    }
+                }
+            }
+            if (!flowEnabled) return@SettingsTabColumn
+            item { SmallTitle(modifier = Modifier.padding(top = 10.dp), text = "好友标签") }
+            item {
+                SettingsCard {
+                    FriendActionModeRow("添加标签", labelMode, "手动选择要添加的微信标签", "自动添加") {
+                        settings.setFriendLabelMode(flow, it)
+                        labelMode = it
+                    }
+                    if (labelMode != FriendActionMode.OFF) {
+                        val manual = labelMode == FriendActionMode.MANUAL
                         InsetDivider()
-                        ActionRow("回复步骤", describeAutoReplySteps(steps), onEditSteps)
-                    } else if (automationKeys != null && onSelectLabels != null && tabs.selectedIndex == 1) {
-                        val keys = automationKeys
-                        SwitchRow(sp, keys.labelNewFriendEnable, "自动标签新加好友", "给好友添加“新加好友”标签", false)
+                        SwitchRow(
+                            sp, flow.labelNewFriendEnable, "新加好友标签",
+                            if (manual) "在确认时可选“新加好友”标签" else "给好友添加“新加好友”标签",
+                            false
+                        )
                         InsetDivider()
-                        SwitchRow(labelDateEnabled, "自动标签日期", "按日期格式生成一个标签") {
+                        SwitchRow(
+                            labelDateEnabled, "日期标签",
+                            if (manual) "在确认时可选当天的日期标签" else "按日期格式生成一个标签"
+                        ) {
                             labelDateEnabled = it
-                            sp.edit().putBoolean(keys.labelDateEnable, it).apply()
+                            sp.edit().putBoolean(flow.labelDateEnable, it).apply()
                         }
                         if (labelDateEnabled) {
                             InsetDivider()
                             InputRow("标签日期格式", "例如 yyyy-MM-dd", labelDateFormat) { labelDateFormat = it }
                         }
-                        InsetDivider()
-                        SwitchRow(labelExistingEnabled, "自动标签已有标签", "把好友加入已选择的微信标签") {
-                            labelExistingEnabled = it
-                            sp.edit().putBoolean(keys.labelExistingEnable, it).apply()
-                        }
-                        if (labelExistingEnabled) {
+                        if (!manual) {
                             InsetDivider()
-                            ActionRow("选择标签", autoReplyLabelSummary(selectedLabelNames), onSelectLabels)
+                            SwitchRow(labelExistingEnabled, "添加已有标签", "把好友加入已选择的微信标签") {
+                                labelExistingEnabled = it
+                                sp.edit().putBoolean(flow.labelExistingEnable, it).apply()
+                            }
+                            if (labelExistingEnabled) {
+                                InsetDivider()
+                                ActionRow("选择标签", autoReplyLabelSummary(selectedLabelNames), onSelectLabels)
+                            }
                         }
-                    } else if (automationKeys != null && onSelectLabels != null) {
-                        val keys = automationKeys
-                        SwitchRow(sp, keys.remarkNewFriendEnable, "自动备注新加好友", "备注里加入“新加好友”", false)
+                    }
+                }
+            }
+            item { SmallTitle(modifier = Modifier.padding(top = 10.dp), text = "自动备注") }
+            item {
+                SettingsCard {
+                    SwitchRow(sp, flow.remarkNewFriendEnable, "自动备注新加好友", "备注里加入“新加好友”", false)
+                    InsetDivider()
+                    SwitchRow(sp, flow.remarkNicknameSuffixEnable, "加昵称后面", "备注格式为微信昵称 + 备注内容", false)
+                    InsetDivider()
+                    SwitchRow(remarkDateEnabled, "自动备注日期", "备注里加入日期") {
+                        remarkDateEnabled = it
+                        sp.edit().putBoolean(flow.remarkDateEnable, it).apply()
+                    }
+                    if (remarkDateEnabled) {
                         InsetDivider()
-                        SwitchRow(sp, keys.remarkNicknameSuffixEnable, "加昵称后面", "备注格式为微信昵称 + 备注内容", false)
+                        InputRow("备注日期格式", "例如 yyMMdd", remarkDateFormat) { remarkDateFormat = it }
+                    }
+                    InsetDivider()
+                    SwitchRow(remarkCustomEnabled, "自动备注自定义文本", "备注里加入自定义内容") {
+                        remarkCustomEnabled = it
+                        sp.edit().putBoolean(flow.remarkCustomEnable, it).apply()
+                    }
+                    if (remarkCustomEnabled) {
                         InsetDivider()
-                        SwitchRow(remarkDateEnabled, "自动备注日期", "备注里加入日期") {
-                            remarkDateEnabled = it
-                            sp.edit().putBoolean(keys.remarkDateEnable, it).apply()
-                        }
-                        if (remarkDateEnabled) {
-                            InsetDivider()
-                            InputRow("备注日期格式", "例如 yyMMdd", remarkDateFormat) { remarkDateFormat = it }
-                        }
-                        InsetDivider()
-                        SwitchRow(remarkCustomEnabled, "自动备注自定义文本", "备注里加入自定义内容") {
-                            remarkCustomEnabled = it
-                            sp.edit().putBoolean(keys.remarkCustomEnable, it).apply()
-                        }
-                        if (remarkCustomEnabled) {
-                            InsetDivider()
-                            InputRow("备注自定义文本", "例如 渠道A", remarkCustomText) { remarkCustomText = it }
-                        }
-                    } else {
-                        SwitchRow(tagEnabled, "自动打标签", "处理后把好友加入指定标签") {
-                            tagEnabled = it
-                            sp.edit().putBoolean(tagEnabledKey, it).apply()
-                        }
-                        if (tagEnabled) {
-                            InsetDivider()
-                            InputRow("标签名称", "标签需要微信里已存在", tagName) { tagName = it }
-                        }
+                        InputRow("备注自定义文本", "例如 渠道A", remarkCustomText) { remarkCustomText = it }
                     }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun FriendActionModeRow(
+    title: String,
+    mode: FriendActionMode,
+    manualSummary: String,
+    automaticLabel: String,
+    onModeChanged: (FriendActionMode) -> Unit
+) {
+    val options = listOf(
+        PopupChoice("关闭", FriendActionMode.OFF.name),
+        PopupChoice("手动确认", FriendActionMode.MANUAL.name),
+        PopupChoice(automaticLabel, FriendActionMode.AUTO.name)
+    )
+    PopupChoiceRow(
+        title = title,
+        summary = if (mode == FriendActionMode.MANUAL) manualSummary else options.first { it.value == mode.name }.label,
+        options = options,
+        currentValue = mode.name,
+        onValueChanged = { onModeChanged(FriendActionMode.valueOf(it)) }
+    )
 }
 
 @Composable
