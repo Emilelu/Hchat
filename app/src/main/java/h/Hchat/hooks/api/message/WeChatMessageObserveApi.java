@@ -13,6 +13,7 @@ import h.Hchat.hooks.api.model.WeChatImageMsg;
 import h.Hchat.hooks.api.model.WeChatPatMsg;
 import h.Hchat.hooks.api.model.WeChatQuoteMsg;
 import h.Hchat.hooks.api.model.WeChatTransferMsg;
+import h.Hchat.utils.XmlValueReader;
 
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -431,8 +432,6 @@ public final class WeChatMessageObserveApi {
 
     private void onMessageReceived(Events.MessageReceived event) {
         if (event == null) return;
-        String nativeUrl = parseApi != null
-                ? parseApi.getXmlParamByTag(event.xml, "nativeurl") : "";
         int type = parseMessageType(event.msgType, event.content);
         boolean outgoing = event.outgoing || isSelf(event.sender);
         String source = !TextUtils.isEmpty(event.source) ? event.source : "add_msg";
@@ -446,7 +445,9 @@ public final class WeChatMessageObserveApi {
                 event.msgSvrId,
                 event.msgSource,
                 selfWxId());
-        String kind = kindOf(transientMessage, nativeUrl);
+        String xml = TextUtils.isEmpty(event.xml) ? event.content : event.xml;
+        String nativeUrl = transientMessage.isApp() ? XmlValueReader.getAppMsgValue(xml, "nativeurl") : "";
+        String kind = kindOf(transientMessage, xml, nativeUrl);
         if (outgoing && !"local_send".equals(source)) {
             markOutgoing(event.talker, event.content);
             WeChatMessageApi.cancelPendingLocalSend(event.talker, event.content);
@@ -522,14 +523,15 @@ public final class WeChatMessageObserveApi {
         if (msg.isOutgoing()) {
             WeChatMessageApi.cancelPendingLocalSend(msg.talker, msg.content);
         }
+        String nativeUrl = msg.nativeUrl();
         dispatch(new ObservedMessage(
                 "message_db",
-                kindOf(msg),
+                kindOf(msg, msg.content, nativeUrl),
                 msg.talker,
                 msg.isOutgoing() ? selfWxId() : "",
                 msg.content,
                 parseApi != null ? parseApi.extractXml(msg.content) : msg.content,
-                parseNativeUrl(msg.content),
+                nativeUrl,
                 isGroup(msg.talker),
                 msg.isOutgoing(),
                 msg));
@@ -601,13 +603,9 @@ public final class WeChatMessageObserveApi {
     private static final long INCOMING_DATABASE_START_GRACE_MS = 10L * 1000L;
     private static final long INCOMING_DATABASE_DEDUP_TTL_MS = 60L * 60L * 1000L;
 
-    private String kindOf(WeChatMessage msg) {
-        return kindOf(msg, "");
-    }
-
-    private String kindOf(WeChatMessage msg, String nativeUrl) {
+    private String kindOf(WeChatMessage msg, String xml, String nativeUrl) {
         if (msg == null) return Kind.UNKNOWN;
-        if (msg.isRedPacket() || containsRedPacket(msg.content)) {
+        if (msg.isApp() && WeChatMessage.hasRedPacketMarker(xml, nativeUrl)) {
             return Kind.RED_PACKET;
         }
         if (msg.isTransfer()) return Kind.TRANSFER;
@@ -645,12 +643,6 @@ public final class WeChatMessageObserveApi {
         }
     }
 
-    private String parseNativeUrl(String content) {
-        if (parseApi == null) return "";
-        String xml = parseApi.extractXml(content);
-        return parseApi.getXmlParamByTag(xml, "nativeurl");
-    }
-
     private int parseMessageType(String value, String content) {
         if (!TextUtils.isEmpty(value)) {
             try {
@@ -659,10 +651,6 @@ public final class WeChatMessageObserveApi {
             } catch (Throwable ignored) {}
         }
         return WeChatMessage.inferType(content);
-    }
-
-    private boolean containsRedPacket(String content) {
-        return parseApi != null && parseApi.containsRedPacketMarker(content);
     }
 
     private boolean isGroup(String talker) {

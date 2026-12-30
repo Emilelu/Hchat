@@ -4,6 +4,7 @@ import android.text.TextUtils;
 
 import h.Hchat.hooks.api.model.WeChatParsedMessage;
 import h.Hchat.hooks.api.model.WeChatMessage;
+import h.Hchat.hooks.api.model.WeChatMessageTypes;
 import h.Hchat.utils.KavaReflector;
 import h.Hchat.utils.XmlValueReader;
 
@@ -38,13 +39,13 @@ public final class WeChatMessageParseApi {
         if (TextUtils.isEmpty(talker) || isInvalidUsername(talker)) return null;
         String sender = resolveSender(content, xml, from, talker);
         if (isInvalidUsername(sender)) return null;
-        String nativeUrl = getXmlParamByTag(xml, "nativeurl");
-        if (TextUtils.isEmpty(nativeUrl) && xml != content) nativeUrl = getXmlParamByTag(content, "nativeurl");
-        String exclusiveRecvUser = getXmlParamByTag(xml, "exclusive_recv_username");
+        int type = resolveMessageType(addMsg, content);
+        boolean app = WeChatMessageTypes.INSTANCE.isApp(type);
+        String nativeUrl = app ? XmlValueReader.getAppMsgValue(xml, "nativeurl") : "";
+        String exclusiveRecvUser = app ? XmlValueReader.getAppMsgValue(xml, "exclusive_recv_username") : "";
         String msgSource = resolveMsgSource(addMsg, content, xml);
         boolean group = isGroupTalker(talker);
-        boolean redPacket = containsRedPacketMarker(content);
-        int type = resolveMessageType(addMsg, content);
+        boolean redPacket = app && WeChatMessage.hasRedPacketMarker(xml, nativeUrl);
         long createTime = resolveCreateTimeSeconds(addMsg);
         long msgSvrId = resolveMsgSvrId(addMsg);
         return new WeChatParsedMessage(
@@ -87,20 +88,7 @@ public final class WeChatMessageParseApi {
     }
 
     public boolean containsRedPacketMarker(String text) {
-        if (TextUtils.isEmpty(text)) return false;
-        String lower = text.toLowerCase();
-        if (lower.contains("receivehongbao")
-                || lower.contains("wxhb_personalreceive")
-                || lower.contains("/hongbao/")) {
-            return true;
-        }
-        String nativeUrl = getXmlParamByTag(text, "nativeurl").toLowerCase();
-        if (nativeUrl.contains("receivehongbao")
-                || nativeUrl.contains("wxhb")
-                || nativeUrl.contains("hongbao")) {
-            return true;
-        }
-        return "2001".equals(getXmlParamByTag(text, "type"));
+        return WeChatMessage.hasRedPacketMarker(text, XmlValueReader.getAppMsgValue(text, "nativeurl"));
     }
 
     public String normalizeUsername(String value) {
