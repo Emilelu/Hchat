@@ -1,13 +1,17 @@
 package h.Hchat.hooks.items.gameemoji
 
+import android.app.Activity
+import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
+import android.view.View
 import h.Hchat.event.Events
 import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.core.BaseFeature
 import h.Hchat.hooks.core.DexInstallScheduler
 import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.core.HookRegistry
+import h.Hchat.preferences.HchatStorage
 import h.Hchat.ui.miuix.VoiceForwardMiuixDialog
 import h.Hchat.utils.KavaReflector
 import io.github.libxposed.api.XposedInterface.Chain
@@ -17,6 +21,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class GameEmojiFeature : BaseFeature() {
     private var runtime: GameEmojiRuntime? = null
+    private val modeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == GameEmojiSettings.KEY_MODE) scheduleInstall()
+    }
 
     override fun featureId(): String = ID
 
@@ -28,17 +35,33 @@ class GameEmojiFeature : BaseFeature() {
 
     override fun onFeatureInstall(context: FeatureContext) {
         runtime = GameEmojiRuntime(context, ::logRuntimeError)
+        HchatStorage.preferences(context.hostContext(), GameEmojiSettings.PREFS_NAME)
+            .registerOnSharedPreferenceChangeListener(modeListener)
+        trackSubscription(WeChatApis.lifecycle()?.subscribe { event ->
+            if (event.isDestroy) runtime?.closeDialogFor(event.activity)
+        })
         scheduleInstall()
         subscribe(Events.DexReady::class.java) { scheduleInstall() }
     }
 
     override fun onFeatureDestroy(context: FeatureContext) {
+        HchatStorage.preferences(context.hostContext(), GameEmojiSettings.PREFS_NAME)
+            .unregisterOnSharedPreferenceChangeListener(modeListener)
+        DexInstallScheduler.cancel(ID)
+        DexInstallScheduler.cancel(PANEL_ID)
+        runtime?.destroy()
         runtime = null
     }
 
     private fun scheduleInstall() {
+        val current = runtime ?: return
         DexInstallScheduler.schedule(ID, name(), stage = DexInstallScheduler.Stage.WARMUP) {
-            runtime?.install() == true
+            current.install()
+        }
+        if (GameEmojiSettings.longPressEnabled(context()?.hostContext() ?: return)) {
+            DexInstallScheduler.schedule(PANEL_ID, name(), stage = DexInstallScheduler.Stage.WARMUP) {
+                current.install() && current.installLongPress()
+            }
         }
     }
 
@@ -48,6 +71,7 @@ class GameEmojiFeature : BaseFeature() {
 
     companion object {
         const val ID = "game_emoji_result"
+        private const val PANEL_ID = "game_emoji_result.panel"
     }
 }
 
@@ -57,13 +81,18 @@ private class GameEmojiRuntime(
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sendingEmoji = ThreadLocal<Any>()
+    private val panelChoice = ThreadLocal<PanelChoice>()
     private val dialogShowing = AtomicBoolean(false)
+    @Volatile private var destroyed = false
+    @Volatile private var dialog: VoiceForwardMiuixDialog.DialogHandle? = null
+    private var dialogActivity: Activity? = null
     private val installed = mutableSetOf<Method>()
     private var emojiFields: Map<String, Field> = emptyMap()
     private var resultSizes: Map<String, Int> = emptyMap()
 
     @Synchronized
     fun install(): Boolean {
+        if (destroyed) return false
         val finder = context.dexFinder()
         val legacy = finder.emojiSendMethod?.takeIf(::isEmojiSendMethod) ?: return false
         if (emojiFields.isEmpty()) {
@@ -86,6 +115,93 @@ private class GameEmojiRuntime(
         return installed.containsAll(targets)
     }
 
+    fun destroy() {
+        destroyed = true
+        mainHandler.removeCallbacksAndMessages(null)
+        dialog?.close()
+        dialog = null
+        dialogActivity = null
+    }
+
+    fun closeDialogFor(activity: Activity) {
+        if (dialogActivity === activity) dialog?.close()
+    }
+
+    @Synchronized
+    fun installLongPress(): Boolean {
+        if (destroyed) return false
+        val panel = GameEmojiPanelLocator.locate(context)
+        if (panel == null) {
+            logger("定位游戏表情长按入口失败，微信=${WeChatApis.config()?.wechatVersionName()}", null)
+            return false
+        }
+        try {
+            if (panel.longClick !in installed) {
+                HookRegistry.get().intercept(panel.longClick, "${GameEmojiFeature.ID}.long_click") { chain ->
+                    val view = chain.getArg(0) as? View ?: return@intercept chain.proceed()
+                    val game = panelGame(view, chain.getArg(3)) ?: return@intercept chain.proceed()
+                    val talker = WeChatApis.chatPage()?.currentTalker()
+                    if (talker.isNullOrBlank() || (chain.getArg(2) as Int) < 0) return@intercept chain.proceed()
+                    val receiver = chain.thisObject
+                    val args = chain.args.toTypedArray()
+                    showChoice(game) { result ->
+                        if (panelGame(view, args[3]) == game && WeChatApis.chatPage()?.currentTalker() == talker) {
+                            sendPanelChoice(panel.click, receiver, args, PanelChoice(talker, game, result.value))
+                        }
+                    }
+                    null
+                }
+                installed.add(panel.longClick)
+            }
+            if (panel.preview !in installed) {
+                // 微信预览返回 true 时会给子项发 CANCEL，必须让游戏格子收到自己的长按。
+                HookRegistry.get().intercept(panel.preview, "${GameEmojiFeature.ID}.preview") { chain ->
+                    val view = chain.getArg(0) as? View ?: return@intercept chain.proceed()
+                    if (panelGame(view, chain.getArg(1)) != null && !WeChatApis.chatPage()?.currentTalker().isNullOrBlank()) {
+                        false
+                    } else chain.proceed()
+                }
+                installed.add(panel.preview)
+            }
+        } catch (error: Throwable) {
+            logger("游戏表情长按安装失败，微信=${WeChatApis.config()?.wechatVersionName()}，目标=$panel", error)
+            return false
+        }
+        return true
+    }
+
+    private fun panelGame(view: View, item: Any?): GameType? {
+        if (destroyed || item == null || !GameEmojiSettings.longPressEnabled(context.hostContext())) return null
+        if (!view.isEnabled || !view.isLongClickable || !view.isAttachedToWindow ||
+            view.parent?.javaClass?.name != "com.tencent.mm.emoji.panel.EmojiPanelRecyclerView"
+        ) return null
+        val field = KavaReflector.declaredFields(item.javaClass).singleOrNull {
+            it.type.name == "com.tencent.mm.api.IEmojiInfo" && !KavaReflector.isStatic(it)
+        } ?: return null
+        val emoji = KavaReflector.readField(field, item) ?: return null
+        return panelGameType(emoji)
+    }
+
+    private fun panelGameType(emoji: Any): GameType? {
+        return when (readString(emoji, FIELD_MD5)) {
+            "08f223fa83f1ca34e143d1e580252c7c" -> GameType.DICE
+            "9bd1281af3a31710a45b84d736363691" -> GameType.RPS
+            else -> null
+        }
+    }
+
+    // 保留原面板的会话、引用及发送流程，选中的结果只作用于本次同步点击。
+    private fun sendPanelChoice(click: Method, receiver: Any?, args: Array<Any?>, choice: PanelChoice) {
+        panelChoice.set(choice)
+        try {
+            KavaReflector.invokeOrThrow(click, receiver, *args)
+        } catch (error: Throwable) {
+            logger("游戏表情点击失败，微信=${WeChatApis.config()?.wechatVersionName()}，目标=$click", error)
+        } finally {
+            panelChoice.remove()
+        }
+    }
+
     private fun findChatUpload(managerSend: Method?, legacy: Method): Method? {
         val owner = managerSend?.declaringClass ?: return null
         val types = legacy.parameterTypes
@@ -106,12 +222,30 @@ private class GameEmojiRuntime(
 
     private fun interceptSend(method: Method, chain: Chain): Any? {
         val emojiInfo = chain.getArg(1) ?: return chain.proceed()
-        if (sendingEmoji.get() === emojiInfo) return chain.proceed()
+        if (destroyed || sendingEmoji.get() === emojiInfo) return chain.proceed()
+        val choice = panelChoice.get()
+        val mode = GameEmojiSettings.mode(context.hostContext())
+        if (choice == null && (mode == GameEmojiSettings.MODE_OFF || mode == GameEmojiSettings.MODE_LONG_PRESS)) {
+            return chain.proceed()
+        }
+        // 微信未取到随机结果时会返回面板原件，不能将它改写成某个固定点数。
+        if (choice != null && panelGameType(emojiInfo) != null) {
+            logger("游戏表情未生成独立结果，已取消本次发送", null)
+            return null
+        }
         val gameType = detectGameType(emojiInfo) ?: return chain.proceed()
-        val host = context.hostContext()
-        if (GameEmojiSettings.pickBeforeSendEnabled(host)) {
-            if (interceptForChoice(method, chain, gameType)) return null
-        } else if (GameEmojiSettings.fixedResultEnabled(host)) {
+        if (choice != null) {
+            if (mode != GameEmojiSettings.MODE_LONG_PRESS || choice.game != gameType ||
+                choice.talker != chain.getArg(0)
+            ) return null
+            if (!applyResult(emojiInfo, gameType, choice.value)) {
+                logger("应用长按选择的游戏表情结果失败", null)
+                return null
+            }
+        } else if (mode == GameEmojiSettings.MODE_TAP) {
+            val pending = PendingSend(method, chain.thisObject, chain.args.toTypedArray(), gameType)
+            if (showChoice(gameType, { replay(pending, null) }) { replay(pending, it) }) return null
+        } else if (mode == GameEmojiSettings.MODE_FIXED) {
             if (!applyResult(emojiInfo, gameType, configuredResult(gameType))) {
                 logger("改写游戏表情结果失败", null)
             }
@@ -130,36 +264,51 @@ private class GameEmojiRuntime(
         }
     }
 
-    private fun interceptForChoice(
-        method: Method,
-        chain: Chain,
-        gameType: GameType
+    private fun showChoice(
+        gameType: GameType,
+        onUnavailable: () -> Unit = {},
+        onChoice: (GameResult) -> Unit
     ): Boolean {
         val activity = WeChatApis.currentActivity()?.currentActivity()
             ?.takeUnless { it.isFinishing || it.isDestroyed }
             ?: return false
         if (!dialogShowing.compareAndSet(false, true)) return true
-        val pending = PendingSend(method, chain.thisObject, chain.args.toTypedArray(), gameType)
         val posted = mainHandler.post {
-            if (activity.isFinishing || activity.isDestroyed) {
+            if (destroyed) return@post
+            if (activity.isFinishing || activity.isDestroyed || WeChatApis.currentActivity()?.currentActivity() !== activity) {
                 dialogShowing.set(false)
-                replay(pending, null)
+                onUnavailable()
                 return@post
             }
-            val choices = resultsFor(gameType).map { it.label to "" }
-            val handle = VoiceForwardMiuixDialog.showChoices(
-                activity = activity,
-                title = if (gameType == GameType.DICE) "选择骰子点数" else "选择猜拳结果",
-                summary = "",
-                choices = choices,
-                onSelected = { index ->
-                    resultsFor(gameType).getOrNull(index)?.let { replay(pending, it) }
-                },
-                onDismiss = { dialogShowing.set(false) }
-            )
-            if (!handle.isShowing()) {
+            val choices = resultsFor(gameType)
+            val chosen = AtomicBoolean(false)
+            val handle = runCatching {
+                VoiceForwardMiuixDialog.showChoices(
+                    activity = activity,
+                    title = if (gameType == GameType.DICE) "选择骰子点数" else "选择猜拳结果",
+                    summary = "",
+                    choices = choices.map { it.label to "" },
+                    onSelected = { index ->
+                        val result = choices.getOrNull(index)
+                        if (!destroyed && result != null && !activity.isFinishing && !activity.isDestroyed &&
+                            WeChatApis.currentActivity()?.currentActivity() === activity &&
+                            chosen.compareAndSet(false, true)
+                        ) onChoice(result)
+                    },
+                    onDismiss = {
+                        dialog = null
+                        dialogActivity = null
+                        dialogShowing.set(false)
+                    }
+                )
+            }.onFailure { logger("显示游戏表情选择框失败", it) }.getOrNull()
+            if (handle == null || !handle.isShowing()) {
                 dialogShowing.set(false)
-                replay(pending, null)
+                if (!destroyed && chosen.compareAndSet(false, true)) onUnavailable()
+            } else {
+                dialogActivity = activity
+                dialog = handle
+                if (destroyed) handle.close()
             }
         }
         if (!posted) dialogShowing.set(false)
@@ -264,6 +413,8 @@ private class GameEmojiRuntime(
     private fun resultsFor(gameType: GameType): List<GameResult> {
         return if (gameType == GameType.DICE) DICE_RESULTS else RPS_RESULTS
     }
+
+    private data class PanelChoice(val talker: String, val game: GameType, val value: Int)
 
     private data class PendingSend(
         val method: Method,
