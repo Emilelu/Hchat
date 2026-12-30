@@ -1,7 +1,5 @@
 package h.Hchat.hooks.api.net;
 
-import android.app.Activity;
-import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -13,18 +11,16 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 
 /**
  * 微信网络发包器缓存与发包封装。
  * 优先直接通过 MMKernel 静态方法或静态字段获取官方 NetSceneQueue 单例（零网络 Hook）；
- * 仅在静态入口不可用时，临时对主队列类返回 boolean 的发包入口做单次捕获并在拿到实例后立即解绑。
+ * 静态入口缺失时仅捕获已验证的队列实例，拿到实例后解绑。
  */
 public class WeChatNetworkDispatcher {
     public interface Logger {
@@ -32,12 +28,8 @@ public class WeChatNetworkDispatcher {
     }
 
     private final Logger logger;
-    private volatile Object dispatcherInstance;
-    private volatile Method dispatcherMethod;
-    private volatile int dispatcherArgCount = 1;
-    private volatile Class<?> primaryQueueClass;
-    private volatile Class<?> kernelClass;
-    private volatile List<Class<?>> queueCandidateClasses = Collections.emptyList();
+    private volatile QueueTarget target;
+    private Class<?> kernelClass;
     private final Map<Method, XposedInterface.HookHandle> activeHookHandles = new ConcurrentHashMap<>();
     private final Object hookLock = new Object();
     private volatile long hookGeneration = -1L;
@@ -57,248 +49,207 @@ public class WeChatNetworkDispatcher {
     public synchronized void hookNetworkQueue(Class<?> netQueueClass,
                                               List<Class<?>> candidates,
                                               Class<?> mmKernelClass) {
-        if (netQueueClass != null) {
-            primaryQueueClass = netQueueClass;
-        }
-        if (mmKernelClass != null) {
-            kernelClass = mmKernelClass;
-        }
+        if (mmKernelClass != null) kernelClass = mmKernelClass;
         LinkedHashSet<Class<?>> classes = new LinkedHashSet<>();
-        if (primaryQueueClass != null) classes.add(primaryQueueClass);
-        if (kernelClass != null) classes.add(kernelClass);
-        if (candidates != null) {
-            for (Class<?> candidate : candidates) {
-                if (candidate != null) classes.add(candidate);
+        if (netQueueClass != null) classes.add(netQueueClass);
+        if (candidates != null) classes.addAll(candidates);
+        classes.remove(null);
+
+        for (Class<?> candidate : classes) {
+            Method send = findSendMethod(candidate);
+            if (send == null) continue;
+            List<Method> getters = findQueueGetters(candidate, classes);
+            QueueTarget previous = target;
+            if (previous != null && previous.send.equals(send) && previous.getters.equals(getters)
+                    && (!getters.isEmpty() || previous.instance() != null || !activeHookHandles.isEmpty())) {
+                return;
             }
-        }
-        queueCandidateClasses = new ArrayList<>(classes);
-        if (classes.isEmpty()) {
-            log("网络队列类为null，且没有候选类");
+            releaseCaptureHooks();
+            QueueTarget next = new QueueTarget(send, getters);
+            target = next;
+            // getter 存在但内核尚未就绪时，留给业务下次调用重新获取。
+            if (getters.isEmpty() && next.instance() == null) installOneShotCaptureHooks(next);
             return;
         }
-
-        // 优先静态直取 NetSceneQueue 单例，正常微信版本（8.0.49/8.0.80/8.0.81 等）无需挂载任何网络 Hook。
-        if (tryResolveQueueDirectly(null)) {
-            return;
-        }
-
-        Class<?> targetQueueClass = resolveTargetQueueClass(null);
-        if (targetQueueClass == null) {
-            log("网络队列候选类无合适发包方法: " + classes.size());
-            return;
-        }
-        primaryQueueClass = targetQueueClass;
-
-        // 静态入口已存在但 MMKernel 尚未完成初始化时，不提前挂 Hook，留待首次 send/isReady 按需直取。
-        if (!findStaticQueueGetters(targetQueueClass).isEmpty()) {
-            return;
-        }
-
-        installOneShotCaptureHooks(targetQueueClass);
+        if (target == null) log("网络队列未找到有效发包入口，候选数=" + classes.size());
     }
 
-    public void releaseHooks() {
+    public synchronized void releaseHooks() {
+        target = null;
+        kernelClass = null;
         releaseCaptureHooks();
     }
 
     public boolean send(Object request) {
-        if (request == null) return false;
-        Object realRequest = unwrapRequest(request);
-        if (realRequest == null) return false;
-
-        if (dispatcherInstance == null || dispatcherMethod == null) {
-            ensureReady(realRequest.getClass());
-        } else if (methodPriority(dispatcherMethod) < 100) {
-            tryCacheFromObject(dispatcherInstance, realRequest.getClass());
+        if (request instanceof Object[] && ((Object[]) request).length == 1) {
+            request = ((Object[]) request)[0];
         }
-
-        Object instance = dispatcherInstance;
-        Method method = dispatcherMethod;
-        int argCount = dispatcherArgCount;
-        if (instance != null && method != null) {
-            try {
-                Object result;
-                if (argCount == 2) {
-                    result = KavaReflector.invokeOrThrow(method, instance, realRequest, 0);
-                } else {
-                    result = KavaReflector.invokeOrThrow(method, instance, realRequest);
-                }
-                return normalizeSendResult(result, method);
-            } catch (Throwable invokeErr) {
-                try {
-                    Method fallbackMethod = KavaReflector.findCompatibleMethod(
-                            instance.getClass(), method.getName(),
-                            argCount == 2
-                                    ? new Object[]{realRequest, Integer.valueOf(0)}
-                                    : new Object[]{realRequest});
-                    if (fallbackMethod == null) throw invokeErr;
-                    if (argCount == 2) {
-                        Object result = KavaReflector.invokeOrThrow(fallbackMethod,
-                                instance, realRequest, 0);
-                        return normalizeSendResult(result, fallbackMethod);
-                    } else {
-                        Object result = KavaReflector.invokeOrThrow(fallbackMethod,
-                                instance, realRequest);
-                        return normalizeSendResult(result, fallbackMethod);
-                    }
-                } catch (Throwable e) {
-                    log("sendNetworkRequest 异常: " + e.getMessage()
-                            + " method=" + method.toGenericString());
-                }
+        if (request == null) return false;
+        QueueTarget current = target;
+        if (current == null || !current.requestType.isInstance(request)) {
+            log("sendNetworkRequest 失败: " + (current == null ? "未定位队列" : "请求类型不匹配")
+                    + " request=" + request.getClass().getName()
+                    + " method=" + (current == null ? "无" : current.send));
+            return false;
+        }
+        Method method = current.send;
+        Object queue = current.instance();
+        if (queue == null) {
+            log("sendNetworkRequest 失败: 队列未就绪 request=" + request.getClass().getName()
+                    + " method=" + method);
+            return false;
+        }
+        // 入队函数可能在产生副作用后抛异常。一次业务调用只提交一次，由调用方管理重试。
+        try {
+            Object result = method.getParameterCount() == 2
+                    ? KavaReflector.invokeOrThrow(method, queue, request, 0)
+                    : KavaReflector.invokeOrThrow(method, queue, request);
+            if (Boolean.TRUE.equals(result) || (result instanceof Number && ((Number) result).intValue() >= 0)) {
+                return true;
             }
-        } else {
-            log("sendNetworkRequest 失败: dispatcher=" + (instance != null)
-                    + " method=" + (method != null));
+            log("sendNetworkRequest 失败: 入队返回=" + result + " request=" + request.getClass().getName()
+                    + " method=" + method);
+        } catch (Throwable error) {
+            Throwable cause = error.getCause() != null ? error.getCause() : error;
+            log("sendNetworkRequest 异常: " + cause.getClass().getName()
+                    + " request=" + request.getClass().getName() + " method=" + method);
         }
         return false;
     }
 
-    private boolean normalizeSendResult(Object result, Method method) {
-        if (result instanceof Boolean) return (Boolean) result;
-        if (result instanceof Number) return ((Number) result).intValue() >= 0;
-        return method != null && method.getReturnType() == void.class;
-    }
-
     public boolean isReady() {
-        if (dispatcherInstance == null || dispatcherMethod == null) {
-            tryResolveQueueDirectly(null);
-        }
-        return dispatcherInstance != null && dispatcherMethod != null;
+        QueueTarget current = target;
+        return current != null && current.instance() != null;
     }
 
     public boolean hasDispatcherInstance() {
-        if (dispatcherInstance == null) {
-            tryResolveQueueDirectly(null);
-        }
-        return dispatcherInstance != null;
+        return isReady();
     }
 
     public boolean hasDispatcherMethod() {
-        if (dispatcherMethod == null) {
-            tryResolveQueueDirectly(null);
-        }
-        return dispatcherMethod != null;
+        return isReady();
     }
 
     public int activeHookCount() {
         return activeHookHandles.size();
     }
 
-    private boolean ensureReady(Class<?> requestClass) {
-        if (requestClass == null) return false;
-        if (dispatcherInstance != null && dispatcherMethod != null) return true;
-        if (tryResolveQueueDirectly(requestClass)) return true;
-        return tryCacheFromClassStatics(queueCandidateClasses, requestClass);
-    }
+    // 只缓存同一队列的入口。微信切换账号或重建内核后，发送时获取当前实例。
+    private static final class QueueTarget {
+        final Method send;
+        final Class<?> requestType;
+        final List<Method> getters;
+        final List<Field> fields = new ArrayList<>();
+        volatile Object captured;
 
-    private boolean tryResolveQueueDirectly(Class<?> requestClass) {
-        if (dispatcherInstance != null && dispatcherMethod != null) return true;
-        Class<?> targetQueueClass = resolveTargetQueueClass(requestClass);
-        if (targetQueueClass == null) return false;
-
-        Object instance = findQueueInstanceFromStaticFields(targetQueueClass);
-        if (instance == null) {
-            for (Method getter : findStaticQueueGetters(targetQueueClass)) {
-                try {
-                    Object candidate = KavaReflector.invoke(getter, null);
-                    if (candidate != null && targetQueueClass.isInstance(candidate)) {
-                        instance = candidate;
-                        break;
-                    }
-                } catch (Throwable ignored) {
-                }
+        QueueTarget(Method send, List<Method> getters) {
+            this.send = send;
+            this.requestType = send.getParameterTypes()[0];
+            this.getters = getters;
+            if (!getters.isEmpty()) return;
+            Class<?> queue = send.getDeclaringClass();
+            for (Field field : KavaReflector.declaredFields(queue)) {
+                if (KavaReflector.isStatic(field) && queue.isAssignableFrom(field.getType())) fields.add(field);
             }
         }
-        if (instance == null) return false;
 
-        Method sendMethod = findBestSendMethod(instance.getClass(), requestClass);
-        if (sendMethod == null) return false;
-        cacheDispatcher(instance, sendMethod, "网络队列直取成功");
-        releaseCaptureHooks();
-        return true;
-    }
-
-    private Class<?> resolveTargetQueueClass(Class<?> requestClass) {
-        Class<?> primary = primaryQueueClass;
-        if (primary != null && findBestPrimarySendMethod(primary, requestClass) != null) {
-            return primary;
-        }
-        for (Class<?> candidate : queueCandidateClasses) {
-            if (candidate == null || candidate.isInterface()) continue;
-            if (findBestPrimarySendMethod(candidate, requestClass) != null) {
-                return candidate;
+        Object instance() {
+            for (Method getter : getters) {
+                Object value = KavaReflector.invoke(getter, null);
+                if (value != null) return value;
             }
-        }
-        return primary;
-    }
-
-    private Object findQueueInstanceFromStaticFields(Class<?> targetQueueClass) {
-        if (targetQueueClass == null) return null;
-        for (Field field : KavaReflector.declaredFields(targetQueueClass)) {
-            try {
-                if (!KavaReflector.isStatic(field)) continue;
-                if (!targetQueueClass.isAssignableFrom(field.getType())
-                        && field.getType() != Object.class) {
-                    continue;
-                }
+            for (Field field : fields) {
                 Object value = KavaReflector.readField(field, (Object) null);
-                if (value != null && targetQueueClass.isInstance(value)) {
+                if (value != null) {
+                    // 一旦静态字段接管，内核重建期间也不能再回退到此前捕获的旧实例。
+                    captured = null;
                     return value;
                 }
-            } catch (Throwable ignored) {
             }
+            return captured;
         }
-        return null;
     }
 
-    private List<Method> findStaticQueueGetters(Class<?> targetQueueClass) {
-        if (targetQueueClass == null) return Collections.emptyList();
+    private List<Method> findQueueGetters(Class<?> queue, LinkedHashSet<Class<?>> candidates) {
         List<Method> getters = new ArrayList<>();
-        LinkedHashSet<Class<?>> owners = new LinkedHashSet<>();
-        if (kernelClass != null) owners.add(kernelClass);
-        owners.add(targetQueueClass);
-        owners.addAll(queueCandidateClasses);
-        for (Class<?> owner : owners) {
-            if (owner == null || owner.isInterface()) continue;
-            for (Method method : KavaReflector.declaredMethods(owner)) {
-                try {
-                    if (!KavaReflector.isStatic(method)) continue;
-                    if (method.getParameterTypes().length != 0) continue;
-                    Class<?> rt = method.getReturnType();
-                    if (rt == null || rt == void.class || rt.isPrimitive() || rt == Object.class) {
-                        continue;
-                    }
-                    if (targetQueueClass.isAssignableFrom(rt)) {
-                        getters.add(method);
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
+        if (kernelClass != null) {
+            collectGetters(kernelClass, queue, getters);
+            if (!getters.isEmpty()) return getters;
+        }
+        for (Class<?> owner : candidates) {
+            if (owner != kernelClass) collectGetters(owner, queue, getters);
         }
         return getters;
     }
 
-    private void installOneShotCaptureHooks(Class<?> targetQueueClass) {
-        if (targetQueueClass == null || targetQueueClass.isInterface()) return;
+    private void collectGetters(Class<?> owner, Class<?> queue, List<Method> getters) {
+        for (Method method : KavaReflector.declaredMethods(owner)) {
+            if (KavaReflector.isStatic(method) && method.getParameterCount() == 0
+                    && queue.isAssignableFrom(method.getReturnType())) {
+                getters.add(method);
+            }
+        }
+    }
+
+    // NetSceneBase.accept/acceptConcurrent 也满足 boolean(Scene)，队列还必须有配对的回调。
+    private Method findSendMethod(Class<?> owner) {
+        if (owner.isInterface()) return null;
+        Method best = null;
+        for (Method method : KavaReflector.declaredMethods(owner)) {
+            if (!isQueueSendMethod(method)) continue;
+            if (best == null || priority(method) > priority(best)) best = method;
+        }
+        return best;
+    }
+
+    private int priority(Method method) {
+        Class<?> result = method.getReturnType();
+        int score = (result == boolean.class || result == Boolean.class) ? 2 : 0;
+        return score + (method.getParameterCount() == 1 ? 1 : 0);
+    }
+
+    private boolean isQueueSendMethod(Method method) {
+        if (KavaReflector.isStatic(method) || KavaReflector.isAbstract(method)) return false;
+        Class<?> result = method.getReturnType();
+        if (result != boolean.class && result != Boolean.class && result != int.class && result != Integer.class) {
+            return false;
+        }
+        String name = method.getName();
+        if ("accept".equals(name) || "acceptConcurrent".equals(name) || "cancel".equals(name) || "d".equals(name)) {
+            return false;
+        }
+        Class<?>[] args = method.getParameterTypes();
+        if (args.length != 1 && !(args.length == 2 && args[1] == int.class)) return false;
+        Class<?> scene = args[0];
+        Class<?> owner = method.getDeclaringClass();
+        if (scene.isPrimitive() || scene.isAssignableFrom(owner)) return false;
+        Method getType = KavaReflector.findMethodRecursive(scene, "getType");
+        if (getType == null || KavaReflector.isStatic(getType) || getType.getReturnType() != int.class) return false;
+        Method callback = KavaReflector.findMethodRecursive(owner, "onSceneEnd",
+                int.class, int.class, String.class, scene);
+        return callback != null && callback.getReturnType() == void.class
+                && !KavaReflector.isStatic(callback) && !KavaReflector.isAbstract(callback);
+    }
+
+    private void installOneShotCaptureHooks(QueueTarget current) {
+        Class<?> targetQueueClass = current.send.getDeclaringClass();
         synchronized (hookLock) {
-            if (dispatcherInstance != null && dispatcherMethod != null) return;
             HookRegistry registry = HookRegistry.get();
             hookGeneration = registry.installationGeneration();
             int hooked = 0;
             for (Method method : KavaReflector.declaredMethods(targetQueueClass)) {
-                if (!isPrimarySendMethod(method, null) || activeHookHandles.containsKey(method)) {
+                if (!isQueueSendMethod(method) || method.getParameterTypes()[0] != current.requestType) {
                     continue;
                 }
                 try {
                     String hookId = "wechat.network_dispatcher."
                             + targetQueueClass.getName() + "." + method.getName();
                     XposedInterface.HookHandle handle = registry.intercept(method, hookId, chain -> {
-                        if (dispatcherInstance == null) {
+                        if (current == target && current.captured == null) {
                             Object instance = chain.getThisObject();
-                            if (instance != null && targetQueueClass.isInstance(instance)) {
-                                Method best = findBestSendMethod(instance.getClass(), null);
-                                cacheDispatcher(instance, best != null ? best : method, "网络发包器单次捕获");
-                                scheduleReleaseCaptureHooks();
+                            if (targetQueueClass.isInstance(instance)) {
+                                current.captured = instance;
+                                scheduleReleaseCaptureHooks(current);
                             }
                         }
                         return chain.proceed();
@@ -317,17 +268,18 @@ public class WeChatNetworkDispatcher {
         }
     }
 
-    private void scheduleReleaseCaptureHooks() {
-        if (activeHookHandles.isEmpty()) return;
+    private void scheduleReleaseCaptureHooks(QueueTarget current) {
+        Runnable release = () -> {
+            synchronized (hookLock) {
+                if (current == target) releaseCaptureHooks();
+            }
+        };
         try {
             Looper mainLooper = Looper.getMainLooper();
-            if (mainLooper != null) {
-                new Handler(mainLooper).post(this::releaseCaptureHooks);
-                return;
-            }
+            if (mainLooper != null && new Handler(mainLooper).post(release)) return;
         } catch (Throwable ignored) {
         }
-        releaseCaptureHooks();
+        release.run();
     }
 
     private void releaseCaptureHooks() {
@@ -348,224 +300,6 @@ public class WeChatNetworkDispatcher {
                 }
             }
         }
-    }
-
-    private Method findBestPrimarySendMethod(Class<?> owner, Class<?> requestClass) {
-        if (owner == null) return null;
-        Method best = null;
-        for (Method method : KavaReflector.declaredMethods(owner)) {
-            if (!isPrimarySendMethod(method, requestClass)) continue;
-            if (best == null || methodPriority(method) > methodPriority(best)) {
-                best = method;
-            }
-        }
-        return best;
-    }
-
-    private Method findBestSendMethod(Class<?> owner, Class<?> requestClass) {
-        Method primary = findBestPrimarySendMethod(owner, requestClass);
-        if (primary != null) return primary;
-        if (owner == null) return null;
-        Method best = null;
-        for (Method method : KavaReflector.declaredMethods(owner)) {
-            if (!isSendMethodCandidate(method, requestClass)) continue;
-            if (best == null || methodPriority(method) > methodPriority(best)) {
-                best = method;
-            }
-        }
-        return best;
-    }
-
-    private boolean isPrimarySendMethod(Method method, Class<?> requestClass) {
-        if (!isSendMethodCandidate(method, requestClass)) return false;
-        Class<?> rt = method.getReturnType();
-        return rt == boolean.class || rt == Boolean.class;
-    }
-
-    private boolean isSendMethodCandidate(Method method, Class<?> requestClass) {
-        try {
-            if (method == null) return false;
-            if (KavaReflector.isStatic(method) || KavaReflector.isAbstract(method)) return false;
-            String name = method.getName();
-            if ("equals".equals(name) || "hashCode".equals(name) || "toString".equals(name)
-                    || "wait".equals(name) || "notify".equals(name) || "notifyAll".equals(name)
-                    || "cancel".equals(name) || "d".equals(name)) {
-                return false;
-            }
-            Class<?>[] params = method.getParameterTypes();
-            if (params == null || (params.length != 1 && params.length != 2)) return false;
-            if (params.length == 2 && params[1] != int.class && params[1] != Integer.class) return false;
-            Class<?> first = params[0];
-            if (first == null || first.isPrimitive() || first == String.class || first == Object.class) return false;
-            if (requestClass != null && !first.isAssignableFrom(requestClass)) return false;
-            if (requestClass == null && !isNetworkRequestType(first)) return false;
-            Class<?> rt = method.getReturnType();
-            return rt == boolean.class || rt == Boolean.class || rt == int.class || rt == Integer.class;
-        } catch (Throwable ignored) {
-            return false;
-        }
-    }
-
-    private boolean isNetworkRequestType(Class<?> type) {
-        if (type == null || type.isPrimitive()) return false;
-        Method getType = KavaReflector.findMethodRecursive(type, "getType");
-        return getType != null
-                && getType.getParameterTypes().length == 0
-                && getType.getReturnType() == int.class;
-    }
-
-    private Object unwrapRequest(Object request) {
-        if (request instanceof Object[]) {
-            Object[] array = (Object[]) request;
-            if (array.length == 1) return array[0];
-        }
-        return request;
-    }
-
-    private boolean tryCacheFromObject(Object candidate, Class<?> requestClass) {
-        if (candidate == null || requestClass == null) return false;
-        try {
-            Method best = findBestSendMethod(candidate.getClass(), requestClass);
-            if (best != null) {
-                cacheDispatcher(candidate, best, "网络发包器方法匹配");
-                return true;
-            }
-        } catch (Throwable ignored) {}
-
-        try {
-            for (Field field : KavaReflector.declaredFields(candidate.getClass())) {
-                Object value = KavaReflector.readField(field, candidate);
-                if (value == null || value == candidate) continue;
-                try {
-                    Method best = findBestSendMethod(value.getClass(), requestClass);
-                    if (best != null) {
-                        cacheDispatcher(value, best, "网络发包器方法匹配");
-                        return true;
-                    }
-                } catch (Throwable ignored) {}
-            }
-        } catch (Throwable ignored) {}
-        return false;
-    }
-
-    private int methodPriority(Method method) {
-        if (method == null) return 0;
-        int score = 0;
-        String name = method.getName();
-        if ("g".equals(name) || "f".equals(name)) score += 80;
-        if ("h".equals(name)) score += 70;
-        if ("doScene".equals(name) || "doSceneImp".equals(name)) score += 80;
-        if ("d".equals(name) || "cancel".equals(name)) score -= 100;
-        Class<?> rt = method.getReturnType();
-        if (rt == boolean.class || rt == Boolean.class) score += 100;
-        if (rt == int.class || rt == Integer.class) score += 20;
-        if (rt == void.class) score -= 50;
-        if (method.getParameterTypes().length == 2) score += 10;
-        return score;
-    }
-
-    private boolean tryCacheFromObjectDeep(Object candidate, Class<?> requestClass,
-                                           int depth, Set<Object> visited) {
-        if (candidate == null || requestClass == null) return false;
-        try {
-            if (visited != null) {
-                if (visited.contains(candidate)) return false;
-                visited.add(candidate);
-            }
-        } catch (Throwable ignored) {}
-        if (tryCacheFromObject(candidate, requestClass)) return true;
-        if (depth <= 0) return false;
-
-        try {
-            Class<?> cur = candidate.getClass();
-            while (cur != null && cur != Object.class) {
-                for (Field field : KavaReflector.declaredFields(cur)) {
-                    try {
-                        Object value = KavaReflector.readField(field, candidate);
-                        if (shouldSkipDeepScan(value)) continue;
-                        if (tryCacheFromObjectDeep(value, requestClass, depth - 1, visited)) return true;
-                    } catch (Throwable ignored) {}
-                }
-                cur = cur.getSuperclass();
-            }
-        } catch (Throwable ignored) {}
-        return false;
-    }
-
-    private boolean tryCacheFromClassStatics(List<Class<?>> classes, Class<?> requestClass) {
-        if (classes == null || requestClass == null) return false;
-        for (Class<?> clazz : classes) {
-            if (tryCacheFromClassStatics(clazz, requestClass)) return true;
-        }
-        return false;
-    }
-
-    private boolean tryCacheFromClassStatics(Class<?> clazz, Class<?> requestClass) {
-        if (clazz == null || requestClass == null) return false;
-        Set<Object> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-        try {
-            Class<?> cur = clazz;
-            while (cur != null && cur != Object.class) {
-                for (Field field : KavaReflector.declaredFields(cur)) {
-                    try {
-                        if (!KavaReflector.isStatic(field)) continue;
-                        Object value = KavaReflector.readField(field, (Object) null);
-                        if (shouldSkipDeepScan(value)) continue;
-                        if (tryCacheFromObjectDeep(value, requestClass, 3, visited)) {
-                            log("网络发包器主动缓存成功: " + clazz.getName());
-                            return true;
-                        }
-                    } catch (Throwable ignored) {}
-                }
-                cur = cur.getSuperclass();
-            }
-        } catch (Throwable ignored) {}
-
-        try {
-            for (Method method : KavaReflector.declaredMethods(clazz)) {
-                try {
-                    if (!KavaReflector.isStatic(method)) continue;
-                    if (method.getParameterTypes().length != 0) continue;
-                    Class<?> rt = method.getReturnType();
-                    if (rt == null || rt == void.class || rt.isPrimitive() || rt == String.class) continue;
-                    Object value = KavaReflector.invoke(method, null);
-                    if (shouldSkipDeepScan(value)) continue;
-                    if (tryCacheFromObjectDeep(value, requestClass, 3, visited)) {
-                        log("网络发包器主动缓存成功: " + clazz.getName() + "#" + method.getName());
-                        return true;
-                    }
-                } catch (Throwable ignored) {}
-            }
-        } catch (Throwable ignored) {}
-        return false;
-    }
-
-    private boolean shouldSkipDeepScan(Object value) {
-        if (value == null) return true;
-        try {
-            Class<?> clazz = value.getClass();
-            if (clazz.isPrimitive() || clazz.isEnum() || clazz.isArray()) return true;
-            if (value instanceof String || value instanceof Number || value instanceof Boolean
-                    || value instanceof Character || value instanceof Context || value instanceof Activity
-                    || value instanceof Class || value instanceof Method || value instanceof Field) {
-                return true;
-            }
-            String name = clazz.getName();
-            return name.startsWith("java.")
-                    || name.startsWith("android.view.")
-                    || name.startsWith("android.widget.")
-                    || name.startsWith("android.graphics.");
-        } catch (Throwable ignored) {
-            return true;
-        }
-    }
-
-    private void cacheDispatcher(Object instance, Method method, String reason) {
-        if (instance == null || method == null) return;
-        dispatcherInstance = instance;
-        dispatcherMethod = method;
-        dispatcherArgCount = method.getParameterTypes().length;
-        log(reason + ": " + instance.getClass().getName() + "#" + method.getName());
     }
 
     private void log(String message) {
