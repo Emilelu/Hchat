@@ -14,9 +14,11 @@ class AutoReplyFeature : BaseFeature() {
 
     override fun onFeatureInit(context: FeatureContext) {
         registerSettingsProvider(AutoReplySettingsProvider())
+        registerSettingsProvider(FriendRequestSettingsProvider())
     }
 
     override fun onFeatureInstall(context: FeatureContext) {
+        FriendAcceptanceHook.schedule(context)
         subscribe(Events.DexReady::class.java) {
             val observe = WeChatApis.message().observe()
             if (observe == null) {
@@ -34,7 +36,9 @@ class AutoReplyFeature : BaseFeature() {
     }
 
     override fun onFeatureDestroy(context: FeatureContext) {
+        FriendAcceptanceHook.cancelInstallation()
         AutoReplyRuntime.releaseTransientState()
+        FriendActionPrompt.clear()
     }
 
     companion object {

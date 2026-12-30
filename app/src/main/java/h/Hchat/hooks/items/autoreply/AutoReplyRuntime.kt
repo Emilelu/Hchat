@@ -4,11 +4,13 @@ import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Bundle
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.widget.Toast
+import h.Hchat.hooks.api.contact.WeChatAccountApi
 import h.Hchat.hooks.api.core.WeChatApis
 import h.Hchat.hooks.api.message.WeChatMessageObserveApi
 import h.Hchat.hooks.api.model.WeChatMessage
@@ -51,6 +53,8 @@ import kotlin.random.Random
 object AutoReplyRuntime {
     private const val TAG = "[Hchat:AutoReply]"
     private const val AT_ALL_WXID = "notify@all"
+    private const val FRIEND_SYNC_TIMEOUT_MS = 15_000L
+    private const val FRIEND_SYNC_INTERVAL_MS = 500L
     private const val XIAOZHI_INPUT_SAMPLE_RATE = 16000
     private const val XIAOZHI_INPUT_CHANNELS = 1
     private const val XIAOZHI_INPUT_FRAME_DURATION_MS = 60
@@ -69,6 +73,8 @@ object AutoReplyRuntime {
     private val httpClient = OkHttpClient.Builder()
         .pingInterval(30, TimeUnit.SECONDS)
         .build()
+    private val manualAccepts = LinkedHashMap<Triple<String, String, String>, Long>()
+    private val pendingLabelCreations = ConcurrentHashMap<Pair<String, String>, Long>()
     private val replyCounts = ConcurrentHashMap<String, Int>()
     private val lastReplyTimes = ConcurrentHashMap<String, Long>()
     private val aiHistories = ConcurrentHashMap<String, MutableList<AiMessage>>()
@@ -133,6 +139,7 @@ object AutoReplyRuntime {
      */
     fun releaseTransientState() {
         workGeneration.incrementAndGet()
+        synchronized(manualAccepts) { manualAccepts.clear() }
         clearAllAiHistories()
         replyCounts.clear()
         lastReplyTimes.clear()
@@ -268,6 +275,7 @@ object AutoReplyRuntime {
         val talker = message.talker.ifBlank { message.getTalker() }
         if (account.isBlank() || talker.isBlank() || settings.shouldExcludeTalker(talker)) return
         val generation = workGeneration.get()
+        val outgoingGeneration = FriendFlow.OUTGOING.generation.get()
         executor.execute {
             runCatching {
                 workGuard.withCondition({
@@ -275,7 +283,7 @@ object AutoReplyRuntime {
                         settings.shouldHandleMessages() && !settings.shouldExcludeTalker(talker)
                 }) {
                     if (!workGuard.isCurrent()) return@withCondition
-                    handleFriendAccepted(context, settings, message)
+                    handleFriendAccepted(context, settings, message, outgoingGeneration)
                     if (settings.isEnabled() && workGuard.isCurrent()) handleAutoReply(context, settings, message)
                 }
             }.onFailure { HLog.e("$TAG 处理消息失败: ${it.javaClass.simpleName}", it) }
@@ -284,12 +292,16 @@ object AutoReplyRuntime {
 
     fun handleNewFriend(context: Context, event: ScriptNewFriendHook.NewFriendEvent) {
         val settings = AutoReplySettings(context)
-        if (!settings.getBoolean(AutoReplySettings.KEY_AUTO_ACCEPT_ENABLE, false)) return
+        val requestGeneration = FriendFlow.INCOMING.generation.get()
+        if (settings.friendRequestMode() != FriendActionMode.AUTO) return
         val account = WeChatApis.contact().account()?.selfWxId()?.takeIf { it.isNotBlank() } ?: return
         val wxid = event.wxid
         if (wxid == account || wxid.isBlank() || event.ticket.isBlank()) return
-        fun current() = settings.getBoolean(AutoReplySettings.KEY_AUTO_ACCEPT_ENABLE, false) &&
-            WeChatApis.contact().account()?.selfWxId() == account
+        val generation = workGeneration.get()
+        fun current() = generation == workGeneration.get() &&
+            requestGeneration == FriendFlow.INCOMING.generation.get() &&
+            settings.friendRequestMode() == FriendActionMode.AUTO &&
+            isFriendAccountCurrent(account)
         executor.execute {
             runCatching {
                 if (!current()) return@runCatching
@@ -299,44 +311,184 @@ object AutoReplyRuntime {
                 if (!verify.acceptRequest(username, event.ticket, event.scene, event.room) || !current()) {
                     return@runCatching
                 }
-                modifyLabelIfNeeded(
-                    wxid,
-                    settings.getBoolean(AutoReplySettings.KEY_AUTO_ACCEPT_TAG_ENABLE, false),
-                    settings.getString(AutoReplySettings.KEY_AUTO_ACCEPT_TAG_NAME, "")
-                )
-                applyFriendLabels(settings, wxid, autoAcceptAutomationKeys)
-                applyFriendRemark(settings, wxid, autoAcceptAutomationKeys)
-                val delay = settings.getLong(AutoReplySettings.KEY_AUTO_ACCEPT_DELAY_MS, 2000L).coerceAtLeast(0L)
-                executeSteps(context, wxid, settings.autoAcceptSteps(), MessageContext(talker = wxid, sender = wxid),
-                    delay, stillEnabled = ::current)
-            }.onFailure {
-                HLog.e("$TAG 好友申请处理失败: ${it.message}", it)
+                processAcceptedFriend(context, settings, FriendFlow.INCOMING,
+                    MessageContext(talker = wxid, sender = wxid), ::current)
+            }.onFailure { HLog.e("$TAG 好友申请处理失败", it) }
+        }
+    }
+
+    internal fun handleManualFriendAccepted(context: Context, wxid: String, ticket: String) {
+        val settings = AutoReplySettings(context)
+        val requestGeneration = FriendFlow.INCOMING.generation.get()
+        if (settings.friendRequestMode() != FriendActionMode.MANUAL) return
+        val account = WeChatApis.contact().account()?.selfWxId()?.takeIf { it.isNotBlank() } ?: return
+        if (wxid.isBlank() || wxid == account || ticket.isBlank()) return
+        val generation = workGeneration.get()
+        fun current() = generation == workGeneration.get() &&
+            requestGeneration == FriendFlow.INCOMING.generation.get() &&
+            settings.friendRequestMode() == FriendActionMode.MANUAL &&
+            isFriendAccountCurrent(account)
+        executor.execute {
+            runCatching {
+                if (!current()) return@runCatching
+                val now = SystemClock.elapsedRealtime()
+                val key = Triple(account, wxid, ticket)
+                synchronized(manualAccepts) {
+                    manualAccepts.values.removeAll { now - it >= 120_000L }
+                    if (manualAccepts.containsKey(key)) return@runCatching
+                    if (manualAccepts.size >= 128) manualAccepts.remove(manualAccepts.keys.first())
+                    manualAccepts[key] = now
+                }
+                processAcceptedFriend(context, settings, FriendFlow.INCOMING,
+                    MessageContext(talker = wxid, sender = wxid), ::current)
+            }.onFailure { HLog.e("$TAG 手动通过好友后续处理失败", it) }
+        }
+    }
+
+    private fun isFriendAccountCurrent(account: String): Boolean {
+        val api = WeChatApis.contact().account() ?: return false
+        if (api.selfWxId() != account) return false
+        // 弹窗在主线程只检查缓存。后台提交前再核对当前数据库里的账号。
+        return Looper.myLooper() == Looper.getMainLooper() ||
+            api.getSelfProfileField(WeChatAccountApi.FIELD_WXID) == account
+    }
+
+    private fun processAcceptedFriend(
+        context: Context,
+        settings: AutoReplySettings,
+        flow: FriendFlow,
+        message: MessageContext,
+        current: () -> Boolean
+    ) {
+        val wxid = message.talker
+        val welcomeGeneration = flow.welcomeGeneration.get()
+        val labelGeneration = flow.labelGeneration.get()
+        val welcomeMode = settings.friendWelcomeMode(flow)
+        val labelMode = settings.friendLabelMode(flow)
+        fun isFriendReady() = WeChatApis.contact().contacts()?.isFriendContactReady(wxid) == true
+        fun canSendWelcome() = welcomeGeneration == flow.welcomeGeneration.get() &&
+            settings.friendWelcomeMode(flow) == welcomeMode && current()
+        fun canChangeLabels() = labelGeneration == flow.labelGeneration.get() &&
+            settings.friendLabelMode(flow) == labelMode && current()
+
+        // 同意请求入队后，微信稍后才会更新联系人关系。
+        awaitFriendSync("好友入库", current, ::isFriendReady) {
+            runCatching { applyFriendRemark(settings, wxid, flow, current) }
+                .onFailure { HLog.e("$TAG 好友备注处理失败", it) }
+            if (welcomeMode != FriendActionMode.OFF) {
+                scheduleFriendTask(settings.getLong(flow.delayMs, 2000L)) {
+                    if (!canSendWelcome() || !isFriendReady()) return@scheduleFriendTask
+                    val steps = if (flow == FriendFlow.INCOMING) settings.autoAcceptSteps() else settings.greetAcceptedSteps()
+                    fun sendWelcome() = executeSteps(context, wxid, steps, message, stillEnabled = ::canSendWelcome)
+                    if (welcomeMode == FriendActionMode.AUTO) {
+                        sendWelcome()
+                        return@scheduleFriendTask
+                    }
+                    val preview = welcomePreview(steps, message)
+                    FriendActionPrompt.show("发送欢迎语", friendPromptName(wxid), listOf(preview), emptySet(), ::canSendWelcome) {
+                        scheduleFriendTask(0L) { if (canSendWelcome() && isFriendReady()) sendWelcome() }
+                    }
+                }
+            }
+            if (labelMode == FriendActionMode.OFF || !canChangeLabels()) return@awaitFriendSync
+            runCatching {
+                if (labelMode == FriendActionMode.AUTO) {
+                    applyFriendLabels(wxid, configuredFriendLabels(settings, flow), configuredLegacyLabel(settings, flow),
+                        ::canChangeLabels)
+                } else {
+                    promptFriendLabels(settings, wxid, flow, ::canChangeLabels)
+                }
+            }.onFailure { HLog.e("$TAG 好友标签处理失败", it) }
+        }
+    }
+
+    private fun welcomePreview(steps: List<AutoReplyStep>, message: MessageContext): String {
+        val first = steps.firstOrNull()
+        if (first == null || first.mode != AutoReplySettings.REPLY_TEXT) return "发送已配置的欢迎语（共 ${steps.size} 步）"
+        val content = format(first.content, message).trim()
+        val preview = if (content.length > 60) content.take(60) + "…" else content
+        return if (steps.size == 1) "发送「$preview」" else "发送「$preview」等 ${steps.size} 步欢迎语"
+    }
+
+    private fun friendPromptName(wxid: String): String {
+        val name = WeChatApis.contact().contacts()?.getDisplayName(wxid).orEmpty()
+        return if (name.isBlank() || name == wxid) wxid else "$name（$wxid）"
+    }
+
+    private fun promptFriendLabels(
+        settings: AutoReplySettings,
+        wxid: String,
+        flow: FriendFlow,
+        current: () -> Boolean
+    ) {
+        val contacts = WeChatApis.contact().contacts() ?: return
+        val suggested = suggestedFriendLabels(settings, flow)
+        var choices = emptyList<String>()
+        awaitFriendSync("读取好友标签", current, ready = {
+            val synced = contacts.getSyncedContactLabels() ?: return@awaitFriendSync false
+            choices = (suggested + synced.map { it.labelName }.filter { it.isNotBlank() }.sorted()).toList()
+            true
+        }) {
+            if (choices.isEmpty() || !contacts.isFriendContactReady(wxid)) return@awaitFriendSync
+            FriendActionPrompt.show("添加好友标签", friendPromptName(wxid), choices, emptySet(), current) { selected ->
+                val names = selected.mapNotNull(choices::getOrNull).toSet()
+                scheduleFriendTask(0L) {
+                    // 已删除的已有标签不重建，只允许创建用户勾选的日期和“新加好友”标签。
+                    applyFriendLabels(wxid, names, "", current, createMissing = suggested)
+                }
             }
         }
+    }
+
+    private fun scheduleFriendTask(delayMs: Long, action: () -> Unit) {
+        scheduler.schedule({
+            executor.execute {
+                runCatching(action).onFailure { HLog.e("$TAG 好友后续处理失败", it) }
+            }
+        }, delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+    }
+
+    // 定时器只负责重新投递，等待微信同步时让出自动回复的串行线程。
+    private fun awaitFriendSync(
+        stage: String,
+        current: () -> Boolean,
+        ready: () -> Boolean,
+        onReady: () -> Unit
+    ) {
+        val deadline = SystemClock.elapsedRealtime() + FRIEND_SYNC_TIMEOUT_MS
+        fun check() {
+            if (!current()) return
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0L) {
+                HLog.e("$TAG 等待${stage}超时")
+            } else if (ready()) {
+                if (current()) onReady()
+            } else {
+                scheduleFriendTask(minOf(remaining, FRIEND_SYNC_INTERVAL_MS), ::check)
+            }
+        }
+        check()
     }
 
     private fun handleFriendAccepted(
         context: Context,
         settings: AutoReplySettings,
-        message: WeChatMessageObserveApi.ObservedMessage
+        message: WeChatMessageObserveApi.ObservedMessage,
+        outgoingGeneration: Long
     ) {
-        if (!settings.getBoolean(AutoReplySettings.KEY_GREET_ACCEPTED_ENABLE, false)) return
+        if (!settings.isFriendFlowEnabled(FriendFlow.OUTGOING)) return
         val talker = message.talker.ifBlank { message.getTalker() }
         val content = plainContent(message).trim()
         if (talker.isBlank() || message.group || talker.endsWith("@chatroom")) return
         if (content != AutoReplySettings.FRIEND_ACCEPTED_KEYWORD) return
-        modifyLabelIfNeeded(
-            talker,
-            settings.getBoolean(AutoReplySettings.KEY_GREET_ACCEPTED_TAG_ENABLE, false),
-            settings.getString(AutoReplySettings.KEY_GREET_ACCEPTED_TAG_NAME, "")
-        )
-        applyFriendLabels(settings, talker, greetAcceptedAutomationKeys)
-        applyFriendRemark(settings, talker, greetAcceptedAutomationKeys)
-        val delay = settings.getLong(AutoReplySettings.KEY_GREET_ACCEPTED_DELAY_MS, 2000L).coerceAtLeast(0L)
-        executeSteps(context, talker, settings.greetAcceptedSteps(), MessageContext(
+        val active = workGuard.capture()
+        val greeting = MessageContext(
             talker = talker, sender = talker, content = content,
             msgId = message.getMsgId(), msgSvrId = message.message?.msgSvrId ?: 0L
-        ), delay, stillEnabled = { settings.getBoolean(AutoReplySettings.KEY_GREET_ACCEPTED_ENABLE, false) })
+        )
+        fun current() = outgoingGeneration == FriendFlow.OUTGOING.generation.get() && active() &&
+            settings.isFriendFlowEnabled(FriendFlow.OUTGOING) && isFriendAccountCurrent(greeting.account)
+        processAcceptedFriend(context, settings, FriendFlow.OUTGOING, greeting, ::current)
     }
 
     private fun handleAutoReply(
@@ -2526,44 +2678,81 @@ object AutoReplyRuntime {
         return hour * 3600 + minute * 60 + second
     }
 
-    private fun modifyLabelIfNeeded(wxid: String, enabled: Boolean, label: String) {
-        if (!enabled || wxid.isBlank() || label.isBlank()) return
-        runCatching { WeChatApis.contact().contacts()?.modifyContactLabelList(wxid, label) }
-    }
+    private fun suggestedFriendLabels(settings: AutoReplySettings, flow: FriendFlow): Set<String> =
+        buildSet {
+            if (settings.getBoolean(flow.labelNewFriendEnable, false)) add("新加好友")
+            if (settings.getBoolean(flow.labelDateEnable, false)) {
+                add(formatDate(settings.getString(flow.labelDateFormat, "yyyy-MM-dd"), "yyyy-MM-dd"))
+            }
+        }
 
-    private fun applyFriendLabels(settings: AutoReplySettings, wxid: String, keys: FriendAutomationKeys) {
-        if (wxid.isBlank()) return
-        val labels = linkedSetOf<String>()
-        if (settings.getBoolean(keys.labelNewFriendEnable, false)) {
-            labels += "新加好友"
+    private fun configuredFriendLabels(settings: AutoReplySettings, flow: FriendFlow): Set<String> =
+        suggestedFriendLabels(settings, flow).toMutableSet().apply {
+            if (settings.getBoolean(flow.labelExistingEnable, false)) {
+                addAll(splitSavedNames(settings.getString(flow.labelSelectedNames, "")))
+            }
         }
-        if (settings.getBoolean(keys.labelDateEnable, false)) {
-            labels += formatDate(settings.getString(keys.labelDateFormat, "yyyy-MM-dd"), "yyyy-MM-dd")
-        }
-        if (settings.getBoolean(keys.labelExistingEnable, false)) {
-            labels += splitSavedNames(settings.getString(keys.labelSelectedNames, ""))
-        }
-        if (labels.isEmpty()) return
+
+    private fun configuredLegacyLabel(settings: AutoReplySettings, flow: FriendFlow): String =
+        if (settings.getBoolean(flow.tagEnable, false)) settings.getString(flow.tagName, "").trim() else ""
+
+    private fun applyFriendLabels(
+        wxid: String,
+        selected: Set<String>,
+        legacyLabel: String,
+        current: () -> Boolean,
+        createMissing: Set<String> = selected
+    ) {
+        if (selected.isEmpty() && legacyLabel.isEmpty()) return
+        val labels = selected.toMutableSet()
         val contacts = WeChatApis.contact().contacts() ?: return
-        labels.forEach { label ->
-            runCatching { contacts.addContactLabel(label) }
-                .onFailure { HLog.e("$TAG 创建好友标签失败: $label ${it.message}", it) }
+        val account = WeChatApis.contact().account()?.selfWxId()?.takeIf { it.isNotBlank() } ?: return
+        val requested = mutableSetOf<String>()
+        awaitFriendSync("好友标签同步", current, ready = {
+            if (!contacts.isFriendContactReady(wxid)) return@awaitFriendSync false
+            val synced = contacts.getSyncedContactLabels()?.mapTo(hashSetOf()) { it.labelName }
+                ?: return@awaitFriendSync false
+            // 旧配置只选择已有标签。新建接口返回的是预估 ID，必须等待正式标签落库。
+            if (legacyLabel.isNotEmpty() && legacyLabel in synced) labels += legacyLabel
+            labels.retainAll(synced + createMissing)
+            val missing = labels - synced
+            for (name in missing) {
+                if (!requested.add(name)) continue
+                if (!current()) return@awaitFriendSync false
+                // 同一账号连续通过多个好友时，共用尚未完成的同名标签创建请求。
+                val key = account to name
+                val started = SystemClock.elapsedRealtime()
+                if (pendingLabelCreations.putIfAbsent(key, started) != null) continue
+                scheduler.schedule({ pendingLabelCreations.remove(key, started) },
+                    FRIEND_SYNC_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                if (contacts.addContactLabel(name).isBlank()) {
+                    pendingLabelCreations.remove(key, started)
+                    HLog.e("$TAG 好友标签创建请求提交失败")
+                }
+            }
+            missing.isEmpty()
+        }) {
+            labels.forEach { pendingLabelCreations.remove(account to it) }
+            if (labels.isEmpty() || !contacts.isFriendContactReady(wxid) || !current()) return@awaitFriendSync
+            if (!contacts.modifyContactLabelList(wxid, labels.toList())) {
+                HLog.e("$TAG 自动追加好友标签失败")
+            }
         }
-        runCatching { contacts.modifyContactLabelList(wxid, labels.toList()) }
-            .onFailure { HLog.e("$TAG 修改好友标签失败: ${it.message}", it) }
     }
 
-    private fun applyFriendRemark(settings: AutoReplySettings, wxid: String, keys: FriendAutomationKeys) {
+    private fun applyFriendRemark(
+        settings: AutoReplySettings, wxid: String, flow: FriendFlow, current: () -> Boolean
+    ) {
         if (wxid.isBlank()) return
         val parts = mutableListOf<String>()
-        if (settings.getBoolean(keys.remarkNewFriendEnable, false)) {
+        if (settings.getBoolean(flow.remarkNewFriendEnable, false)) {
             parts += "新加好友"
         }
-        if (settings.getBoolean(keys.remarkDateEnable, false)) {
-            parts += formatDate(settings.getString(keys.remarkDateFormat, "yyMMdd"), "yyMMdd")
+        if (settings.getBoolean(flow.remarkDateEnable, false)) {
+            parts += formatDate(settings.getString(flow.remarkDateFormat, "yyMMdd"), "yyMMdd")
         }
-        if (settings.getBoolean(keys.remarkCustomEnable, false)) {
-            settings.getString(keys.remarkCustomText, "").trim()
+        if (settings.getBoolean(flow.remarkCustomEnable, false)) {
+            settings.getString(flow.remarkCustomText, "").trim()
                 .takeIf { it.isNotBlank() }
                 ?.let { parts += it }
         }
@@ -2573,11 +2762,12 @@ object AutoReplyRuntime {
         val nickname = contacts.getContact(wxid)?.let { contact ->
             contact.nickname.ifBlank { contact.displayName() }.ifBlank { wxid }
         } ?: wxid
-        val remark = if (settings.getBoolean(keys.remarkNicknameSuffixEnable, false)) {
+        val remark = if (settings.getBoolean(flow.remarkNicknameSuffixEnable, false)) {
             nickname + suffix
         } else {
             suffix
         }
+        if (!current()) return
         runCatching { contacts.modifyContactRemark(wxid, remark) }
             .onFailure { HLog.e("$TAG 修改好友备注失败: ${it.message}", it) }
     }
@@ -2634,48 +2824,6 @@ object AutoReplyRuntime {
     private data class XiaozhiVoiceSegment(
         val file: File,
         val durationMs: Int
-    )
-
-    private data class FriendAutomationKeys(
-        val labelNewFriendEnable: String,
-        val labelDateEnable: String,
-        val labelDateFormat: String,
-        val labelExistingEnable: String,
-        val labelSelectedNames: String,
-        val remarkNewFriendEnable: String,
-        val remarkNicknameSuffixEnable: String,
-        val remarkDateEnable: String,
-        val remarkDateFormat: String,
-        val remarkCustomEnable: String,
-        val remarkCustomText: String
-    )
-
-    private val autoAcceptAutomationKeys = FriendAutomationKeys(
-        AutoReplySettings.KEY_AUTO_ACCEPT_LABEL_NEW_FRIEND_ENABLE,
-        AutoReplySettings.KEY_AUTO_ACCEPT_LABEL_DATE_ENABLE,
-        AutoReplySettings.KEY_AUTO_ACCEPT_LABEL_DATE_FORMAT,
-        AutoReplySettings.KEY_AUTO_ACCEPT_LABEL_EXISTING_ENABLE,
-        AutoReplySettings.KEY_AUTO_ACCEPT_LABEL_SELECTED_NAMES,
-        AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_NEW_FRIEND_ENABLE,
-        AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_NICKNAME_SUFFIX_ENABLE,
-        AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_DATE_ENABLE,
-        AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_DATE_FORMAT,
-        AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_CUSTOM_ENABLE,
-        AutoReplySettings.KEY_AUTO_ACCEPT_REMARK_CUSTOM_TEXT
-    )
-
-    private val greetAcceptedAutomationKeys = FriendAutomationKeys(
-        AutoReplySettings.KEY_GREET_ACCEPTED_LABEL_NEW_FRIEND_ENABLE,
-        AutoReplySettings.KEY_GREET_ACCEPTED_LABEL_DATE_ENABLE,
-        AutoReplySettings.KEY_GREET_ACCEPTED_LABEL_DATE_FORMAT,
-        AutoReplySettings.KEY_GREET_ACCEPTED_LABEL_EXISTING_ENABLE,
-        AutoReplySettings.KEY_GREET_ACCEPTED_LABEL_SELECTED_NAMES,
-        AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_NEW_FRIEND_ENABLE,
-        AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_NICKNAME_SUFFIX_ENABLE,
-        AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_DATE_ENABLE,
-        AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_DATE_FORMAT,
-        AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_CUSTOM_ENABLE,
-        AutoReplySettings.KEY_GREET_ACCEPTED_REMARK_CUSTOM_TEXT
     )
 }
 
