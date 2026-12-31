@@ -4362,6 +4362,7 @@ internal fun ContactPickerPage(
     onBack: () -> Unit,
     candidates: List<ContactOption>? = null,
     multiConfirmText: String? = null,
+    header: (@Composable () -> Unit)? = null,
     onConfirm: (List<ContactOption>) -> Unit
 ) {
     var loading by remember(request) { mutableStateOf(true) }
@@ -4587,6 +4588,7 @@ internal fun ContactPickerPage(
                 bottom = padding.calculateBottomPadding() + 84.dp
             )
         ) {
+            if (header != null) item { header() }
             if (!scopeSelectionEnabled && request.enableLabels && contactFilter == ContactPickerFilter.LABELS) {
                 item {
                     SettingsCard {
