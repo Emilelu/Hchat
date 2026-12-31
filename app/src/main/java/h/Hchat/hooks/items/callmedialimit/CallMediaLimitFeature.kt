@@ -236,12 +236,16 @@ internal class CallMediaLimitHooker(
     private fun locateVoipEventAccess(): VoipEventAccess? {
         val eventClass = KavaReflector.loadClass(VOIP_DEVICE_EVENT_CLASS, loader)
             ?: return logVoipAccessFailure("微信通话状态事件类缺失")
-        val dispatch = instanceMethods(eventClass).singleOrNull { method ->
+        val dispatchers = instanceMethods(eventClass).filter { method ->
             method.parameterTypes.isEmpty() &&
                 method.returnType == java.lang.Boolean.TYPE &&
                 !KavaReflector.isStatic(method) &&
                 !KavaReflector.isAbstract(method)
-        } ?: return logVoipAccessFailure("微信通话状态事件派发方法缺失或候选不唯一")
+        }
+        // 8.0.42 里事件基类同时有 getOrder()/publish()，优先取 publish。
+        val dispatch = dispatchers.firstOrNull { it.name == "publish" }
+            ?: dispatchers.singleOrNull()
+            ?: return logVoipAccessFailure("微信通话状态事件派发方法缺失或候选不唯一")
         val resultField = KavaReflector.declaredFields(eventClass).singleOrNull { field ->
             !KavaReflector.isStatic(field) && !field.type.isPrimitive
         } ?: return logVoipAccessFailure("微信通话状态事件结果字段缺失或候选不唯一")
