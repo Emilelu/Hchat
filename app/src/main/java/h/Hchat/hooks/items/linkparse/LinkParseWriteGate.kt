@@ -1,5 +1,7 @@
 package h.Hchat.hooks.items.linkparse
 
+import android.os.Handler
+import android.os.Looper
 import h.Hchat.hooks.api.model.WeChatMessage
 import h.Hchat.utils.HLog
 import h.Hchat.utils.KavaReflector
@@ -25,14 +27,24 @@ internal object LinkParseWriteGate {
     ) {
         try {
             if (id == null || id <= 0L || native == null) return
-            val status = KavaReflector.findFieldRecursive(native.javaClass, "field_status")?.get(native) as? Number
             val sent = KavaReflector.findFieldRecursive(native.javaClass, "field_isSend")?.get(native) as? Number
-            if (status?.toInt() != 2 || sent?.toInt() != 1) return
+            // 8.0.42 插入时 status 还是 1（发送中），要等落库后变成 2 再取。
+            if (sent?.toInt() != 1) return
             val talker = KavaReflector.findFieldRecursive(native.javaClass, "field_talker")?.get(native) as? String
             if (talker.isNullOrBlank()) return
-            val message = lookup(id) ?: return
-            if (!message.isOutgoing() || message.status != 2 || message.msgId != id || message.talker != talker) return
-            accept(message)
+            fun finish(message: WeChatMessage?) {
+                if (message == null) return
+                if (!message.isOutgoing() || message.status != 2 || message.msgId != id || message.talker != talker) return
+                accept(message)
+            }
+            val initial = runCatching { lookup(id) }.getOrNull()
+            if (initial != null && initial.status == 2) {
+                finish(initial)
+                return
+            }
+            Handler(Looper.getMainLooper()).postDelayed({
+                runCatching { finish(lookup(id)) }.onFailure { runCatching(onError) }
+            }, 1500L)
         } catch (_: Throwable) {
             runCatching(onError)
         }
