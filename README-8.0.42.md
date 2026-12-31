@@ -2,7 +2,7 @@
 
 本仓库基于 [Hchat-dev/Hchat](https://github.com/Hchat-dev/Hchat) 主分支源码，目标是让 Hchat 在 **微信 8.0.42（Google Play 版，versionCode 2429）** 上尽可能可用。
 
-仓库简介：适配 8.0.42 Play 版部分功能。
+仓库简介：适配 Play 8.0.42_2429
 
 ## 已做的适配
 
