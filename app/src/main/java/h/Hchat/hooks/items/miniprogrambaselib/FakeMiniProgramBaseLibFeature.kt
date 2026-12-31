@@ -124,6 +124,15 @@ private class MiniProgramCompatibilityRuntime(
             CACHE_LAUNCH_CONSTRUCTOR
         )?.takeIf(::isLaunchConstructor)?.let { return it }
 
+        // 8.0.42：类名没混淆，直接按类名取构造器（锚点日志串在该版本不同）。
+        runCatching {
+            val cls = context.hostClassLoader()
+                .loadClass("com.tencent.mm.plugin.appbrand.launching.cgi.CgiLaunchWxaApp")
+            cls.declaredConstructors.firstOrNull(::isLaunchConstructor)?.let { direct ->
+                return direct
+            }
+        }
+
         val candidates = runCatching {
             context.dexKitBridge().findMethod(
                 FindMethod().apply {
@@ -217,8 +226,9 @@ private class MiniProgramCompatibilityRuntime(
 
     private fun isLaunchConstructor(constructor: Constructor<*>): Boolean {
         val types = constructor.parameterTypes
-        return types.size == 17 &&
-            types[0] == String::class.java &&
+        // 8.0.49+ 是 17 参；8.0.42 是 16 参（少了末尾的 boolean）。
+        if (types.size != 17 && types.size != 16) return false
+        return types[0] == String::class.java &&
             types[1] == java.lang.Boolean.TYPE &&
             types[5] == String::class.java &&
             types[LIB_VERSION_ARG_INDEX] == Integer.TYPE &&
@@ -230,7 +240,7 @@ private class MiniProgramCompatibilityRuntime(
             types[13] == java.lang.Boolean.TYPE &&
             types[14] == String::class.java &&
             types[15] == java.lang.Boolean.TYPE &&
-            types[16] == java.lang.Boolean.TYPE
+            (types.size == 16 || types[16] == java.lang.Boolean.TYPE)
     }
 
     companion object {
