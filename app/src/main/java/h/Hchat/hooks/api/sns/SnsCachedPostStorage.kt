@@ -261,7 +261,17 @@ internal class SnsCachedPostStorage(
             !Modifier.isAbstract(method.modifiers) &&
             method.parameterTypes.isEmpty() &&
             !method.returnType.isPrimitive &&
-            method.returnType.name.startsWith(SNS_STORAGE_PACKAGE)
+            (method.returnType.name.startsWith(SNS_STORAGE_PACKAGE) || isSnsDbType(method.returnType))
+    }
+
+    /** 8.0.42 的 SNS 存储类被混淆（v73.w0 extends k04.f），按基类识别。 */
+    private fun isSnsDbType(type: Class<*>?): Boolean {
+        var cur = type
+        while (cur != null && cur != Any::class.java) {
+            if (cur.name == "k04.f") return true
+            cur = cur.superclass
+        }
+        return false
     }
 
     private fun isGetByIdMethod(method: Method, storageClass: Class<*>): Boolean {

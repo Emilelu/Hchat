@@ -123,20 +123,34 @@ internal class LinkParseRuntime(private val context: FeatureContext) {
             return false
         }
         if (cached == null) DexMethodCache.save(methodPrefs, runtimeKey, CACHE_MESSAGE_WRITE, method)
+        val legacyShape = method.parameterTypes[0] == Long::class.javaPrimitiveType
         HookRegistry.get().intercept(method, "link_parse.message_write") { chain ->
-            val capture = if (stopped) null else runCatching {
-                LinkParseWriteGate.capture(settings.enabled(), chain.args.toTypedArray())
+            val args = chain.args.toTypedArray()
+            val nativeArg = if (legacyShape) null else args.getOrNull(0)
+            val legacyCapture = if (!legacyShape || stopped) null else runCatching {
+                LinkParseWriteGate.capture(settings.enabled(), args)
             }.onFailure { HLog.e("[Hchat:LinkParse] 消息写入捕获失败", it) }.getOrNull()
+            val insertCapture = if (legacyShape || stopped || !settings.enabled()) null else nativeArg
             val result = chain.proceed()
-            if (!stopped && capture != null) {
+            if (!stopped && (legacyCapture != null || insertCapture != null)) {
                 runCatching {
-                    LinkParseWriteGate.observe(
-                        result = (result as? Number)?.toInt(),
-                        capture = capture,
-                        lookup = { id -> WeChatApis.message().store()?.getMessageById(id) },
-                        accept = ::handleMessage,
-                        onError = { HLog.e("[Hchat:LinkParse] 消息写入观察失败") }
-                    )
+                    if (legacyShape) {
+                        LinkParseWriteGate.observe(
+                            result = (result as? Number)?.toInt(),
+                            capture = legacyCapture,
+                            lookup = { id -> WeChatApis.message().store()?.getMessageById(id) },
+                            accept = ::handleMessage,
+                            onError = { HLog.e("[Hchat:LinkParse] 消息写入观察失败") }
+                        )
+                    } else {
+                        LinkParseWriteGate.observeInsert(
+                            id = (result as? Number)?.toLong(),
+                            native = insertCapture,
+                            lookup = { id -> WeChatApis.message().store()?.getMessageById(id) },
+                            accept = ::handleMessage,
+                            onError = { HLog.e("[Hchat:LinkParse] 消息写入观察失败") }
+                        )
+                    }
                 }.onFailure { HLog.e("[Hchat:LinkParse] 消息写入观察失败", it) }
             }
             result
@@ -156,10 +170,18 @@ internal class LinkParseRuntime(private val context: FeatureContext) {
 
     private fun isMessageWriteMethod(method: Method): Boolean {
         val p = method.parameterTypes
-        return p.size == 3 && p[0] == Long::class.javaPrimitiveType && p[2] == Boolean::class.javaPrimitiveType &&
+        if (p.size == 3 && p[0] == Long::class.javaPrimitiveType && p[2] == Boolean::class.javaPrimitiveType &&
             method.returnType == Int::class.javaPrimitiveType &&
             KavaReflector.findFieldRecursive(p[1], "field_status") != null &&
             KavaReflector.findFieldRecursive(p[1], "field_isSend") != null
+        ) return true
+        // 8.0.42: insert(MsgInfo, boolean) -> long
+        if (p.size == 2 && p[1] == Boolean::class.javaPrimitiveType &&
+            method.returnType == Long::class.javaPrimitiveType &&
+            KavaReflector.findFieldRecursive(p[0], "field_status") != null &&
+            KavaReflector.findFieldRecursive(p[0], "field_isSend") != null
+        ) return true
+        return false
     }
 
     private fun handleMessage(message: WeChatMessage) {

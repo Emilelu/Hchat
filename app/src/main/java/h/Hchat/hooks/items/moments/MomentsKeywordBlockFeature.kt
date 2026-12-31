@@ -1233,6 +1233,16 @@ private class MomentsKeywordBlockRuntime(
             types[0] == String::class.java &&
             types[1].isArray &&
             types[1].componentType == String::class.java &&
-            method.declaringClass.name.startsWith(SNS_STORAGE_PACKAGE)
+            isSnsStorageClass(method.declaringClass)
+    }
+
+    /** 8.0.42 的 SNS 存储类被混淆（v73.w0 extends k04.f），按基类识别。 */
+    private fun isSnsStorageClass(clazz: Class<*>?): Boolean {
+        var current = clazz
+        while (current != null && current != Any::class.java) {
+            if (current.name.startsWith(SNS_STORAGE_PACKAGE) || current.name == "k04.f") return true
+            current = current.superclass
+        }
+        return false
     }
 }

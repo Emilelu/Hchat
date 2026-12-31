@@ -50,9 +50,10 @@ internal object MessageBlockChatLocator {
         }.filterNot { KavaReflector.isAbstract(it) || KavaReflector.isStatic(it) }.distinct()
 
         val targets = linkedMapOf<String, List<Method>>()
+        // 8.0.42 的聊天适配器被混淆（如 h24.b），类名前缀不再固定；
+        // 方法本身由 "[handleMsgChange] isLockNotify:" 锚点唯一确定，这里只保留签名过滤。
         targets["refresh"] = methods("refresh").filter {
-            it.declaringClass.name.startsWith("com.tencent.mm.ui.chatting.adapter.") &&
-                it.parameterCount == 0 && it.returnType == Void.TYPE
+            it.parameterCount == 0 && it.returnType == Void.TYPE
         }
         targets["fts"] = methods("fts").map { it.declaringClass }.distinct()
             .filter { it.name.substringBeforeLast('.') == "com.tencent.mm.plugin.fts" }

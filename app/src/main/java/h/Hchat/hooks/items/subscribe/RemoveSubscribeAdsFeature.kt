@@ -388,9 +388,9 @@ class RemoveSubscribeAdsFeature : BaseFeature() {
             var installed = 0
             // 服务启用状态和静态转发同时用于普通品牌卡，分别校验接收者和第一个参数。
             val master = exactMethod(serviceBase, loader, serviceEnabled)
-            if (master != null && master.returnType == java.lang.Boolean.TYPE) {
+            if (master?.returnType == java.lang.Boolean.TYPE) {
                 val ok = runCatching {
-                    HookRegistry.get().intercept(master, "subscribe_ads.service_master_switch") { chain ->
+                    HookRegistry.get().intercept(master!!, "subscribe_ads.service_master_switch") { chain ->
                         if (!adService.isInstance(chain.thisObject) || !enabled()) return@intercept chain.proceed()
                         dropped.incrementAndGet()
                         if (switchLogged.compareAndSet(false, true)) {
@@ -405,8 +405,8 @@ class RemoveSubscribeAdsFeature : BaseFeature() {
                 if (ok) installed++
             }
             val toggle = exactMethod(service, loader, cardEnabled)
-            if (toggle != null && toggle.returnType == java.lang.Boolean.TYPE &&
-                hookFirstHit(toggle, enabled, "$service#$cardEnabled", "关闭广告卡片开关", false)
+            if (toggle?.returnType == java.lang.Boolean.TYPE &&
+                hookFirstHit(toggle!!, enabled, "$service#$cardEnabled", "关闭广告卡片开关", false)
             ) installed++
 
             fun blockEvent(owner: String, name: String, vararg params: Class<*>) {
@@ -423,9 +423,9 @@ class RemoveSubscribeAdsFeature : BaseFeature() {
             val forward = KavaReflector.findDeclaredMethod(
                 base, dispatch, base, Integer.TYPE, String::class.java, String::class.java
             )
-            if (forward != null && forward.returnType == Void.TYPE && Modifier.isStatic(forward.modifiers)) {
+            if (forward?.returnType == Void.TYPE && Modifier.isStatic(forward!!.modifiers)) {
                 val ok = runCatching {
-                    HookRegistry.get().intercept(forward, "subscribe_ads.frame_dispatch") { chain ->
+                    HookRegistry.get().intercept(forward!!, "subscribe_ads.frame_dispatch") { chain ->
                         if (!adService.isInstance(chain.getArg(0)) || !enabled()) return@intercept chain.proceed()
                         dropped.incrementAndGet()
                         null
@@ -558,9 +558,9 @@ class RemoveSubscribeAdsFeature : BaseFeature() {
         private fun hookBrsTimeline(loader: ClassLoader, enabled: () -> Boolean): Int {
             var installed = 0
             val reply = exactMethod("ox.d", loader, "j", List::class.java)
-            if (reply != null && reply.returnType == Void.TYPE) {
+            if (reply?.returnType == Void.TYPE) {
                 runCatching {
-                    HookRegistry.get().intercept(reply, "subscribe_ads.brs_card_reply") { chain ->
+                    HookRegistry.get().intercept(reply!!, "subscribe_ads.brs_card_reply") { chain ->
                         val cards = chain.getArg(0) as? List<*>
                         if (cards.isNullOrEmpty() || !enabled() || cards.any {
                                 it?.javaClass?.name != "com.tencent.pigeon.brand_service.BrsAdDynamicCardInfo"
@@ -573,9 +573,9 @@ class RemoveSubscribeAdsFeature : BaseFeature() {
             }
             val plugin = KavaReflector.loadClass("lx.o", loader) ?: return installed
             val event = exactMethod("yw0.e", loader, "c", String::class.java, String::class.java)
-            if (event != null && plugin.superclass == event.declaringClass && event.returnType == Void.TYPE) {
+            if (plugin.superclass == event?.declaringClass && event?.returnType == Void.TYPE) {
                 runCatching {
-                    HookRegistry.get().intercept(event, "subscribe_ads.brs_event") { chain ->
+                    HookRegistry.get().intercept(event!!, "subscribe_ads.brs_event") { chain ->
                         if (chain.getArg(0) != "onBrsAdServerInfo" || !plugin.isInstance(chain.thisObject) || !enabled()) {
                             return@intercept chain.proceed()
                         }

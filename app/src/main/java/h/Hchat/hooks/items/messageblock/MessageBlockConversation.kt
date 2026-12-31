@@ -29,6 +29,54 @@ internal object MessageBlockConversation {
             true
         }.getOrElse {
             logFailure("定位或安装 updateConversation(List)", it)
+            val ok = installLegacyFilter(context)
+            val blockedCount = MessageBlockSettings(context.hostContext()).bindings()
+                .count { it.enabled && it.action == MessageBlockSettings.ACTION_BLOCK }
+            HLog.e("$TAG 8.0.42 会话过滤 fallback 安装结果: $ok, 屏蔽会话数=$blockedCount")
+            ok
+        }
+    }
+
+    /**
+     * 8.0.42 兼容：会话通知批次的结构与 8.0.49+ 不同（handleNotify(List) 里没有
+     * (存储, String, int) 形态的取数方法，无法按 Binding 解析）。这里退化为按规则
+     * 直接过滤 notify 列表，被屏蔽的会话不再写入未读/摘要。
+     */
+    private fun installLegacyFilter(context: FeatureContext): Boolean {
+        val loader = context.hostClassLoader()
+        val data = runCatching {
+            context.dexKitBridge().findMethod(FindMethod().apply {
+                matcher(MethodMatcher().apply {
+                    usingEqStrings(ANCHOR)
+                    paramTypes("java.util.List")
+                })
+            }).single()
+        }.getOrNull() ?: return false
+        val batch = runCatching { data.getMethodInstance(loader) }.getOrNull() ?: return false
+        if (KavaReflector.isStatic(batch) || batch.returnType != Void.TYPE) return false
+        return runCatching {
+            HookRegistry.get().intercept(batch, "message_block.conversation_legacy") { chain ->
+                val list = chain.getArg(0) as? List<*> ?: return@intercept chain.proceed()
+                val first = list.firstOrNull() ?: return@intercept chain.proceed()
+                val talkerField = KavaReflector.findFieldRecursive(first.javaClass, "a")
+                    ?: return@intercept chain.proceed()
+                val blocked = MessageBlockSettings(context.hostContext()).bindings()
+                    .asSequence()
+                    .filter { it.enabled && it.action == MessageBlockSettings.ACTION_BLOCK }
+                    .map { it.targetId }
+                    .toSet()
+                if (blocked.isEmpty()) return@intercept chain.proceed()
+                val filtered = list.filter { element ->
+                    val talker = element?.let { KavaReflector.readField(talkerField, it) as? String }
+                    talker == null || talker !in blocked
+                }
+                if (filtered.size == list.size) return@intercept chain.proceed()
+                HLog.e("$TAG 8.0.42 过滤会话通知 ${list.size - filtered.size} 条")
+                chain.proceed(arrayOf(filtered))
+            }
+            true
+        }.getOrElse { error ->
+            logFailure("安装 8.0.42 会话过滤 fallback", error)
             false
         }
     }
