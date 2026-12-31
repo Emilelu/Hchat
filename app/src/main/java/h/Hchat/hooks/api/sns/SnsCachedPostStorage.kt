@@ -209,7 +209,19 @@ internal class SnsCachedPostStorage(
         DexMethodCache.load(prefs, runtimeKey, classLoader, CACHE_STORAGE_GETTER)
             ?.takeIf(::isStorageGetter)
             ?.let { return it }
-        val methods = findMethods(STORAGE_GETTER_ANCHORS).filter(::isStorageGetter)
+        var methods = findMethods(STORAGE_GETTER_ANCHORS).filter(::isStorageGetter)
+        if (methods.size != 1) {
+            // 8.0.42：SnsCore 被混淆成 f1，直接按类名取静态无参存储 getter。
+            val fallback = runCatching {
+                val core = classLoader.loadClass("com.tencent.mm.plugin.sns.model.f1")
+                KavaReflector.declaredMethods(core).filter { m ->
+                    java.lang.reflect.Modifier.isStatic(m.modifiers) &&
+                        m.parameterTypes.isEmpty() &&
+                        isSnsDbType(m.returnType)
+                }
+            }.getOrElse { emptyList() }
+            if (fallback.size == 1) methods = fallback
+        }
         if (methods.size != 1) {
             DexMethodCache.clear(prefs, runtimeKey, CACHE_STORAGE_GETTER)
             logger("朋友圈缓存存储入口数量异常: ${methods.size}")

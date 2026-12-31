@@ -365,7 +365,7 @@ private class ChatTimeStyleRuntime(
         if (!needsBinding()) return
         val holder = args?.getOrNull(0) ?: return
         val message = args.getOrNull(2) ?: return
-        val timeView = KavaReflector.readField(timeField, holder) as? TextView ?: return
+        val timeView = findTimeView(holder) ?: return
         val raw = runCatching {
             KavaReflector.invokeMethod(message, "getCreateTime") as? Number
         }.getOrNull()?.toLong() ?: 0L
