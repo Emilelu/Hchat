@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
 import android.view.View
+import android.view.ViewGroup
 import android.widget.TextView
 import h.Hchat.dexkit.DexMethodCache
 import h.Hchat.event.Events
@@ -16,7 +17,9 @@ import h.Hchat.hooks.items.editmsg.MessageTimeEditor
 import h.Hchat.preferences.HchatStorage
 import h.Hchat.utils.HLog
 import h.Hchat.utils.KavaReflector
+import org.luckypray.dexkit.query.FindClass
 import org.luckypray.dexkit.query.FindMethod
+import org.luckypray.dexkit.query.matchers.ClassMatcher
 import org.luckypray.dexkit.query.matchers.MethodMatcher
 import java.lang.reflect.Field
 import java.lang.reflect.Method
@@ -27,6 +30,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 class ChatTimeStyleFeature : BaseFeature() {
     private var runtime: ChatTimeStyleRuntime? = null
@@ -98,6 +102,7 @@ private class ChatTimeStyleRuntime(
         }
     }
 
+    private val legacyDebug = AtomicInteger(0)
     @Volatile private var installed = false
 
     init {
@@ -115,8 +120,14 @@ private class ChatTimeStyleRuntime(
     @Synchronized
     fun install(): Boolean {
         if (installed) return true
+        // 8.0.4x 没有 MvvmChattingItem，旧缓存可能是脏的，直接走适配器分支。
+        if (WeChatApis.version()?.versionName()?.startsWith("8.0.4") == true) {
+            if (installLegacyItemTimeHook()) return true
+            if (installLegacyAdapterHook()) return true
+        }
         val method = locateBindMethod() ?: run {
             HLog.e("$TAG 定位聊天时间绑定方法失败")
+            if (installLegacyAdapterHook()) return true
             return false
         }
         return runCatching {
@@ -295,6 +306,199 @@ private class ChatTimeStyleRuntime(
             SimpleDateFormat(ChatTimeStyleSettings.DEFAULT_TIME_FORMAT, Locale.getDefault())
                 .format(Date(timestamp))
         }
+    }
+
+    /**
+     * 8.0.42 兼容：聊天条目是 RecyclerView（h24.b extends a94.m），
+     * 绑定入口是 Z4 -> D5(holder, position, payloads)。
+     * 这里按适配器日志标签定位类，挂 D5，再从 holder.itemView 找到时间 TextView 改写。
+     */
+    /**
+     * 8.0.42 真正的聊天时间标签入口：
+     * com.tencent.mm.ui.chatting.viewitems.i#h(i$c holder, q24.b presenter, f4 msg, String)
+     * 内部会调用 i#g0 设置 holder.userTV 的文本，这里直接在条目上按设置改写。
+     */
+    private fun installLegacyItemTimeHook(): Boolean {
+        val loader = context.hostClassLoader()
+        val methods = runCatching {
+            context.dexKitBridge().findMethod(FindMethod().apply {
+                matcher(MethodMatcher().apply {
+                    paramTypes(
+                        "com.tencent.mm.ui.chatting.viewitems.i\$c",
+                        "q24.b",
+                        "com.tencent.mm.storage.f4",
+                        "java.lang.String"
+                    )
+                    returnType("void")
+                })
+            }).mapNotNull { runCatching { it.getMethodInstance(loader) }.getOrNull() }
+                .filter { !KavaReflector.isAbstract(it) && !KavaReflector.isStatic(it) }
+                .distinctBy { it.declaringClass.name + "#" + it.name }
+        }.getOrElse { emptyList() }
+        HLog.e("$TAG 8.0.42 条目时间方法候选=${methods.size}")
+        if (methods.isEmpty()) return false
+        val timeField = KavaReflector.findFieldRecursive(methods.first().parameterTypes[0], "userTV")
+            ?: return false
+        var hooked = 0
+        for (method in methods) {
+            val ok = runCatching {
+                HookRegistry.get().intercept(method, "${ChatTimeStyleFeature.ID}.item_time.${method.declaringClass.simpleName}") { chain ->
+                    val result = chain.proceed()
+                    runCatching { applyItemTime(chain.args.toTypedArray(), timeField) }
+                    result
+                }
+                true
+            }.getOrElse { error ->
+                HLog.e("$TAG 8.0.42 条目时间 Hook 失败 ${method.declaringClass.name}#${method.name}: ${error.message}")
+                false
+            }
+            if (ok) hooked++
+        }
+        if (hooked > 0) {
+            installed = true
+            HLog.e("$TAG 8.0.42 聊天时间(条目) Hook 已安装 $hooked 个实现")
+        }
+        return hooked > 0
+    }
+
+    private fun applyItemTime(args: Array<Any?>?, timeField: Field) {
+        if (!needsBinding()) return
+        val holder = args?.getOrNull(0) ?: return
+        val message = args.getOrNull(2) ?: return
+        val timeView = KavaReflector.readField(timeField, holder) as? TextView ?: return
+        val raw = runCatching {
+            KavaReflector.invokeMethod(message, "getCreateTime") as? Number
+        }.getOrNull()?.toLong() ?: 0L
+        if (raw <= 0L) return
+        // 8.0.42 的 getCreateTime 返回毫秒；老版本是秒，统一换算成毫秒。
+        val millis = if (raw > 100000000000L) raw else raw * 1000L
+        when (currentMode()) {
+            ChatTimeStyleSettings.MODE_HIDDEN -> timeView.visibility = View.GONE
+            ChatTimeStyleSettings.MODE_EVERY -> {
+                timeView.visibility = View.VISIBLE
+                timeView.text = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(millis))
+            }
+            ChatTimeStyleSettings.MODE_CUSTOM -> {
+                timeView.visibility = View.VISIBLE
+                timeView.text = formatTime(millis)
+            }
+            else -> Unit
+        }
+    }
+
+    private fun installLegacyAdapterHook(): Boolean {
+        val loader = context.hostClassLoader()
+        val candidates = runCatching {
+            val found = ArrayList<Class<*>>()
+            for (anchor in listOf("MicroMsg.ChattingDataAdapterV2", "[onBindViewHolder] isSDCardAvailable")) {
+                context.dexKitBridge().findClass(FindClass().apply {
+                    matcher(ClassMatcher().apply { usingStrings(listOf(anchor)) })
+                }).mapNotNullTo(found) { KavaReflector.loadClass(it.name, loader) }
+            }
+            found.distinct()
+        }.getOrElse { emptyList() }
+        HLog.e("$TAG 8.0.42 adapter 候选=${candidates.size} ${candidates.joinToString { it.name }}")
+        fun isViewHolder(cls: Class<*>): Boolean {
+            var current: Class<*>? = cls
+            while (current != null && current != Any::class.java) {
+                if (current.name.startsWith("androidx.recyclerview.widget.RecyclerView$")) return true
+                current = current.superclass
+            }
+            return false
+        }
+        fun bindOf(cls: Class<*>): Method? = KavaReflector.declaredMethods(cls).firstOrNull { m ->
+            m.returnType == Void.TYPE && m.parameterTypes.size == 2 &&
+                isViewHolder(m.parameterTypes[0]) &&
+                m.parameterTypes[1] == Integer.TYPE
+        }
+        val adapterClass = candidates.firstOrNull { it.name == "h24.b" && bindOf(it) != null }
+            ?: candidates.firstOrNull { bindOf(it) != null } ?: return false
+        val bind = bindOf(adapterClass) ?: return false
+        HLog.e("$TAG 8.0.42 adapter=${adapterClass.name} bind=${bind.name}")
+        val messageAt = KavaReflector.declaredMethods(adapterClass).firstOrNull { m ->
+            m.parameterTypes.contentEquals(arrayOf(Integer.TYPE)) &&
+                m.returnType.name.startsWith("com.tencent.mm.storage.")
+        }
+        return runCatching {
+            HookRegistry.get().intercept(bind, "${ChatTimeStyleFeature.ID}.legacy_bind") { chain ->
+                val result = chain.proceed()
+                HLog.e("$TAG 8.0.42 legacy callback fired")
+                runCatching { applyLegacyTime(chain.thisObject, chain.args.toTypedArray(), messageAt) }
+                result
+            }
+            installed = true
+            HLog.e("$TAG 8.0.42 聊天时间样式 Hook 已安装: ${adapterClass.name}#${bind.name}")
+            true
+        }.getOrElse { error ->
+            HLog.e("$TAG 8.0.42 聊天时间样式 Hook 安装失败: ${error.message}", error)
+            false
+        }
+    }
+
+    private fun applyLegacyTime(owner: Any?, args: Array<Any?>?, messageAt: Method?) {
+        if (!needsBinding()) return
+        val debug = legacyDebug.getAndIncrement() < 6
+        val position = (args?.getOrNull(1) as? Number)?.toInt() ?: return
+        val holder = args?.getOrNull(0) ?: return
+        if (debug) HLog.e("$TAG 8.0.42 legacy enter holder=${holder.javaClass.name}")
+        val itemViewField = KavaReflector.findFieldRecursive(holder.javaClass, "itemView")
+        if (itemViewField == null) {
+            if (debug) HLog.e("$TAG 8.0.42 legacy 无 itemView 字段")
+            return
+        }
+        val itemView = KavaReflector.readField(itemViewField, holder) as? View
+        if (itemView == null) {
+            if (debug) HLog.e("$TAG 8.0.42 legacy itemView 为空")
+            return
+        }
+        val timeView = findLegacyTimeLabel(itemView)
+        if (timeView == null) {
+            if (debug) HLog.e("$TAG 8.0.42 legacy 未找到时间标签 children=${(itemView as? ViewGroup)?.childCount}")
+            return
+        }
+        when (currentMode()) {
+            ChatTimeStyleSettings.MODE_HIDDEN -> timeView.visibility = View.GONE
+            ChatTimeStyleSettings.MODE_EVERY, ChatTimeStyleSettings.MODE_CUSTOM -> {
+                val message = messageAt?.let { m ->
+                    runCatching { KavaReflector.invoke(m, owner, position) }.getOrNull()
+                } ?: (KavaReflector.readField(owner, "f") as? List<*>)?.getOrNull(position)
+                val seconds = message?.let { m ->
+                    runCatching { KavaReflector.invokeMethod(m, "getCreateTime") as? Number }
+                        .getOrNull()?.toLong()
+                } ?: 0L
+                if (debug) {
+                    HLog.e("$TAG 8.0.42 legacy pos=$position text=${timeView.text} secs=$seconds msg=${message != null}")
+                }
+                if (seconds > 0L) {
+                    timeView.visibility = View.VISIBLE
+                    timeView.text = if (currentMode() == ChatTimeStyleSettings.MODE_EVERY) {
+                        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(seconds * 1000L))
+                    } else {
+                        formatTime(seconds * 1000L)
+                    }
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun findLegacyTimeLabel(root: View): TextView? {
+        val pattern = Regex(
+            "^(\\d{1,2}:\\d{2}|昨天.*|前天.*|星期.*|\\d{1,2}月\\d{1,2}日.*|\\d{4}年.*)$"
+        )
+        val queue = ArrayDeque<View>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val view = queue.removeFirst()
+            if (view is TextView) {
+                val text = view.text?.toString()?.trim().orEmpty()
+                if (text.isNotEmpty() && pattern.matches(text)) return view
+            }
+            if (view is ViewGroup) {
+                for (index in 0 until view.childCount) queue.add(view.getChildAt(index))
+            }
+        }
+        return null
     }
 
     private fun locateBindMethod(): Method? {
