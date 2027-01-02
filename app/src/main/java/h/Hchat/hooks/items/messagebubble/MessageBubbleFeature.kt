@@ -95,9 +95,10 @@ private class MessageBubbleRenderer(
             HLog.e("$TAG 未找到聊天气泡资源: ${BUBBLE_VIEW_RESOURCES.joinToString()}")
             return false
         }
-        val method = locateAdapterBindMethod() ?: run {
+        val method = locateAdapterBindMethod()
+        if (method == null) {
             HLog.e("$TAG 定位聊天消息绑定方法失败")
-            return false
+            return installLegacyAdapterHook()
         }
         return runCatching {
             HookRegistry.get().intercept(method, MessageBubbleFeature.ID) { chain ->
@@ -1150,6 +1151,7 @@ private class MessageBubbleRenderer(
 
     private fun findRootView(holder: Any): View? {
         (KavaReflector.readField(holder, "itemView") as? View)?.let { return it }
+        (KavaReflector.readField(holder, "convertView") as? View)?.let { return it }
         return KavaReflector.readField(findRootField(holder.javaClass), holder) as? View
     }
 
@@ -1167,6 +1169,75 @@ private class MessageBubbleRenderer(
             current = current.superclass
         }
         return null
+    }
+
+    /**
+     * 8.0.42：聊天条目由 viewitems.i 的 133 个实现绑定，签名为
+     * f(i$c holder, q24.b presenter, f4 msg, String)。
+     * 用 [holder, null, msg, null] 复刻 8.0.49+ 的绑定参数布局，复用原有气泡渲染。
+     */
+    private fun installLegacyAdapterHook(): Boolean {
+        val loader = context.hostClassLoader()
+        val methods = runCatching {
+            context.dexKitBridge().findMethod(
+                org.luckypray.dexkit.query.FindMethod().apply {
+                    matcher(org.luckypray.dexkit.query.matchers.MethodMatcher().apply {
+                        paramTypes(
+                            "com.tencent.mm.ui.chatting.viewitems.i\$c",
+                            "q24.b",
+                            "com.tencent.mm.storage.f4",
+                            "java.lang.String"
+                        )
+                        returnType("void")
+                    })
+                }
+            ).mapNotNull { data -> runCatching { data.getMethodInstance(loader) }.getOrNull() }
+                .filter { !KavaReflector.isAbstract(it) && !KavaReflector.isStatic(it) }
+                .distinctBy { it.declaringClass.name + "#" + it.name }
+        }.getOrElse { emptyList() }
+        HLog.e("$TAG 8.0.42 legacy 候选=${methods.size}")
+        if (methods.isEmpty()) return false
+        var hooked = 0
+        for (method in methods) {
+            val ok = runCatching {
+                HookRegistry.get().intercept(
+                    method,
+                    "${MessageBubbleFeature.ID}.legacy.${method.declaringClass.simpleName}"
+                ) { chain ->
+                    val holder = chain.args.getOrNull(0)
+                    val msg = chain.args.getOrNull(2)
+                    val pseudo = listOf(holder, null, msg, null)
+                    val state = captureBindState(pseudo)
+                    val root = state.root ?: return@intercept chain.proceed()
+                    val priorGlass = captureBoundLiquidGlass(root)
+                    restoreBoundBubble(root)
+                    try {
+                        chain.proceed()
+                    } finally {
+                        try {
+                            val liveHolder = root.tag?.takeIf(::isNativeMessageHolder) ?: state.nativeHolder
+                            applyBubble(
+                                pseudo,
+                                if (liveHolder === state.nativeHolder) state else state.copy(nativeHolder = liveHolder),
+                                priorGlass
+                            )
+                        } catch (error: Throwable) {
+                            HLog.e("$TAG 应用气泡失败", error)
+                        }
+                    }
+                }
+                true
+            }.getOrElse { error ->
+                HLog.e("$TAG 8.0.42 legacy 安装失败 ${method.declaringClass.name}#${method.name}: ${error.message}")
+                false
+            }
+            if (ok) hooked++
+        }
+        if (hooked > 0) {
+            adapterBindInstalled = true
+            HLog.e("$TAG 8.0.42 聊天气泡 legacy Hook 已安装 $hooked 个实现")
+        }
+        return hooked > 0
     }
 
     private fun locateAdapterBindMethod(): Method? {

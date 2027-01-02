@@ -91,9 +91,10 @@ private class MessageTextColorRenderer(
     @Synchronized
     fun install(): Boolean {
         if (adapterBindInstalled) return true
-        val method = locateAdapterBindMethod() ?: run {
+        val method = locateAdapterBindMethod()
+        if (method == null) {
             HLog.e("$TAG 定位聊天消息绑定方法失败")
-            return false
+            return installLegacyHook()
         }
         return runCatching {
             HookRegistry.get().intercept(method, "${MessageTextColorFeature.ID}.bind") { chain ->
@@ -109,6 +110,106 @@ private class MessageTextColorRenderer(
         }.getOrElse {
             HLog.e("$TAG 安装聊天消息绑定 Hook 失败: ${it.message}", it)
             false
+        }
+    }
+
+    /** 8.0.42：viewitems.i.f(i$c, q24.b, f4, String) 绑定，holder 与消息都可直接拿到。 */
+    private fun installLegacyHook(): Boolean {
+        val loader = context.hostClassLoader()
+        val methods = runCatching {
+            context.dexKitBridge().findMethod(
+                org.luckypray.dexkit.query.FindMethod().apply {
+                    matcher(org.luckypray.dexkit.query.matchers.MethodMatcher().apply {
+                        paramTypes(
+                            "com.tencent.mm.ui.chatting.viewitems.i\$c",
+                            "q24.b",
+                            "com.tencent.mm.storage.f4",
+                            "java.lang.String"
+                        )
+                        returnType("void")
+                    })
+                }
+            ).mapNotNull { data -> runCatching { data.getMethodInstance(loader) }.getOrNull() }
+                .filter { !KavaReflector.isAbstract(it) && !KavaReflector.isStatic(it) }
+                .distinctBy { it.declaringClass.name + "#" + it.name }
+        }.getOrElse { emptyList() }
+        HLog.e("$TAG 8.0.42 legacy 候选=${methods.size}")
+        if (methods.isEmpty()) return false
+        var hooked = 0
+        for (method in methods) {
+            val ok = runCatching {
+                HookRegistry.get().intercept(
+                    method,
+                    "${MessageTextColorFeature.ID}.legacy.${method.declaringClass.simpleName}"
+                ) { chain ->
+                    try {
+                        chain.proceed()
+                    } finally {
+                        runCatching {
+                            val holder = chain.args.getOrNull(0)
+                            val nativeMessage = chain.args.getOrNull(2)
+                            if (holder != null && nativeMessage != null) {
+                                applyTextColorLegacy(holder, nativeMessage)
+                            }
+                        }.onFailure { HLog.e("消息文字颜色 legacy 回调失败", it) }
+                    }
+                }
+                true
+            }.getOrElse { error ->
+                HLog.e("$TAG 8.0.42 legacy 安装失败 ${method.declaringClass.name}#${method.name}: ${error.message}")
+                false
+            }
+            if (ok) hooked++
+        }
+        if (hooked > 0) {
+            adapterBindInstalled = true
+            HLog.e("$TAG 8.0.42 消息文字颜色 legacy Hook 已安装 $hooked 个实现")
+        }
+        return hooked > 0
+    }
+
+    private fun applyTextColorLegacy(holder: Any, nativeMessage: Any) {
+        val root = findRootView(holder) ?: return
+        if (!isEnabled()) {
+            clearBinding(root)
+            return
+        }
+        val msgId = messageId(nativeMessage)
+        val talker = WeChatApis.chatPage()?.currentTalker().orEmpty()
+        val message = messageFromNative(nativeMessage, talker, msgId) ?: run {
+            clearBinding(root)
+            return
+        }
+        val spec = colorSpec(outgoing = message.isOutgoing(), darkMode = isDarkMode(root.context))
+            ?: run {
+                clearBinding(root)
+                return
+            }
+        val body = message.bodyContent()
+        val overrideMessageSpans = message.isQuote() || message.isNote() ||
+            (WeChatMessageTypes.isChatText(message.type) && (body.contains('#') || body.contains('＃')))
+        val messageKey = if (msgId > 0L) msgId else System.identityHashCode(nativeMessage).toLong()
+        val previous = synchronized(appliedBindingStates) { appliedBindingStates[root] }
+        if (previous?.messageKey == messageKey &&
+            previous.spec == spec &&
+            previous.overrideSpanColors == overrideMessageSpans &&
+            isBindingApplied(previous)
+        ) {
+            return
+        }
+        clearBinding(root)
+        val targets = resolveMessageTextTargets(root, message)
+        if (targets.isEmpty()) return
+        targets.forEach { target ->
+            applyColorSpec(target, spec, overrideSpanColors = overrideMessageSpans || hasClickableSpan(target))
+        }
+        synchronized(appliedBindingStates) {
+            appliedBindingStates[root] = AppliedBindingState(
+                messageKey = messageKey,
+                spec = spec,
+                overrideSpanColors = overrideMessageSpans,
+                targetViews = targets.map { WeakReference(it.view) }
+            )
         }
     }
 
@@ -871,6 +972,7 @@ private class MessageTextColorRenderer(
 
     private fun findRootView(holder: Any): View? {
         (KavaReflector.readField(holder, "itemView") as? View)?.let { return it }
+        (KavaReflector.readField(holder, "convertView") as? View)?.let { return it }
         return KavaReflector.readField(findRootField(holder.javaClass), holder) as? View
     }
 

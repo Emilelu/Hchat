@@ -19,6 +19,7 @@ internal object MessageBlockConversation {
     private const val CACHE = "conversation_v1"
     private const val ANCHOR = "updateConversation talker[%s] msgseq[%d],newConv[%b],newMsgInsertCount[%d], deleteCount[%d], ParentRef[%s], func@count[%s@%d]"
     @Volatile private var active: Binding? = null
+    private val legacyNotifyDiag = java.util.concurrent.atomic.AtomicInteger(0)
 
     fun install(context: FeatureContext): Boolean {
         if (active != null) return true
@@ -60,6 +61,12 @@ internal object MessageBlockConversation {
                 val first = list.firstOrNull() ?: return@intercept chain.proceed()
                 val talkerField = KavaReflector.findFieldRecursive(first.javaClass, "a")
                     ?: return@intercept chain.proceed()
+                if (legacyNotifyDiag.getAndIncrement() < 15) {
+                    val seen = list.mapNotNull { element ->
+                        element?.let { KavaReflector.readField(talkerField, it) as? String }
+                    }
+                    HLog.e("$TAG 8.0.42 legacy notify size=${list.size} talkers=$seen")
+                }
                 val blocked = MessageBlockSettings(context.hostContext()).bindings()
                     .asSequence()
                     .filter { it.enabled && it.action == MessageBlockSettings.ACTION_BLOCK }
