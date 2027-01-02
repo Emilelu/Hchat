@@ -117,8 +117,9 @@ class DisableHotUpdateFeature : BaseFeature() {
         }
 
         private fun hookTinkerLoader(classLoader: ClassLoader): Boolean {
+            // 8.0.42 没有 Tinker 热更新，类不存在时静默跳过。
+            val clazz = runCatching { classLoader.loadClass(TINKER_LOADER) }.getOrNull() ?: return false
             return runCatching {
-                val clazz = classLoader.loadClass(TINKER_LOADER)
                 val methods = clazz.declaredMethods.filter { method ->
                     method.name == "tryLoadPatchFilesInternal" &&
                         method.parameterTypes.size >= 2 &&

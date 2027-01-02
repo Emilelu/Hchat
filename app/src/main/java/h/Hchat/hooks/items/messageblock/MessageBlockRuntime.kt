@@ -155,6 +155,9 @@ private class State(
 
     @Synchronized fun onChange(change: DatabaseChange, message: WeChatMessage?) {
         if (closed) return
+        if (change.isInsert() && message != null && (message.type == 10000 || message.type == 10002)) {
+            HLog.e("[Hchat:MessageBlock] diag db type=${message.type} talker=${message.talker} svr=${message.msgSvrId} local=${message.msgId} content=${message.content.take(30)}")
+        }
         val table = change.table ?: return
         if (change.isDelete()) {
             if (hasSuppressed() && deletes.add(table)) {

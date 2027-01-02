@@ -11,6 +11,7 @@ import h.Hchat.hooks.core.FeatureContext
 import h.Hchat.hooks.core.HookRegistry
 import h.Hchat.hooks.items.customnotify.CustomNotificationRuntime
 import h.Hchat.hooks.items.keywordnotify.KeywordNotificationRuntime
+import h.Hchat.utils.HLog
 import h.Hchat.utils.KavaReflector
 import org.luckypray.dexkit.query.FindMethod
 import org.luckypray.dexkit.query.matchers.MethodMatcher
@@ -74,6 +75,9 @@ class MessageBlockFeature : BaseFeature() {
                         for (index in addMsgArgIndexes) {
                             val arg = chain.args.getOrNull(index) ?: continue
                             val parsed = parser.parseAddMsg(arg, self) ?: continue
+                            if (parsed.type == 10000 || parsed.type == 10002) {
+                                HLog.e("$ID diag addmsg type=${parsed.type} talker=${parsed.talker} sender=${parsed.sender} svr=${parsed.msgSvrId} content=${parsed.content.take(30)}")
+                            }
                             if (parsed.msgSvrId <= 0 || self.isBlank() || !rules.matches(parsed)) continue
                             if (KeywordNotificationRuntime.shouldBypassMessageBlock(context.hostContext(), parsed)) continue
                             if (MessageBlockRuntime.begin(parsed, rules)) pending.add(parsed)

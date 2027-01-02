@@ -102,6 +102,11 @@ internal object MessageBlockChat {
         val talker = KavaReflector.readField(ids.talker, message) as? String ?: return false
         val server = KavaReflector.readField(ids.server, message) as? Long ?: 0L
         val local = KavaReflector.readField(ids.local, message) as? Long ?: 0L
+        if (server <= 0L) {
+            // 8.0.42：语音通话开始/结束等本地系统消息 msgSvrId=0，不进入屏蔽索引；
+            // 只要该会话处于屏蔽状态（存在隐藏记录）就一并隐藏。
+            return MessageBlockRuntime.hasHidden(talker)
+        }
         return MessageBlockRuntime.isHidden(talker, server, local)
     }
 
