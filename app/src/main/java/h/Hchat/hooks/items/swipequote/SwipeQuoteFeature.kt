@@ -351,7 +351,7 @@ private class SwipeQuoteAdapter(
         if (adapterBindInstalled) return true
         val method = locateAdapterBindMethod() ?: run {
             logger("左滑引用定位聊天适配器失败", null)
-            return false
+            return installLegacyAdapterBindHook()
         }
         return runCatching {
             HookRegistry.get().hook(method, object : MethodHook() {
@@ -365,6 +365,65 @@ private class SwipeQuoteAdapter(
             logger("左滑引用聊天适配器Hook失败", it)
             false
         }
+    }
+
+    /**
+     * 8.0.42：viewitems.i.f(i$c, q24.b, f4, String) 绑定；直接拿到 holder 和消息。
+     */
+    private fun installLegacyAdapterBindHook(): Boolean {
+        val loader = context.hostClassLoader()
+        val methods = runCatching {
+            context.dexKitBridge().findMethod(
+                org.luckypray.dexkit.query.FindMethod().apply {
+                    matcher(org.luckypray.dexkit.query.matchers.MethodMatcher().apply {
+                        paramTypes(
+                            "com.tencent.mm.ui.chatting.viewitems.i\$c",
+                            "q24.b",
+                            "com.tencent.mm.storage.f4",
+                            "java.lang.String"
+                        )
+                        returnType("void")
+                    })
+                }
+            ).mapNotNull { data -> runCatching { data.getMethodInstance(loader) }.getOrNull() }
+                .filter { !Modifier.isAbstract(it.modifiers) && !Modifier.isStatic(it.modifiers) }
+                .distinctBy { it.declaringClass.name + "#" + it.name }
+        }.getOrElse { emptyList() }
+        logger("左滑引用 8.0.42 legacy 候选=${methods.size}", null)
+        if (methods.isEmpty()) return false
+        var hooked = 0
+        for (method in methods) {
+            val ok = runCatching {
+                HookRegistry.get().hook(method, object : MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val holder = param.args?.getOrNull(0) ?: return
+                        val msg = param.args?.getOrNull(2) ?: return
+                        runCatching { bindMessageRootLegacy(holder, msg) }
+                            .onFailure { logger("左滑引用 legacy 绑定失败", it) }
+                    }
+                })
+                true
+            }.getOrElse { error ->
+                logger("左滑引用 legacy Hook 失败 ${method.declaringClass.name}#${method.name}", error)
+                false
+            }
+            if (ok) hooked++
+        }
+        if (hooked > 0) {
+            adapterBindInstalled = true
+            logger("左滑引用 8.0.42 legacy Hook 已安装 $hooked 个实现", null)
+        }
+        return hooked > 0
+    }
+
+    private fun bindMessageRootLegacy(holder: Any, msg: Any) {
+        val msgId = messageId(msg)
+        if (msgId <= 0L) return
+        val talker = WeChatApis.chatPage()?.currentTalker().orEmpty()
+        if (talker.isEmpty()) return
+        val root = findRootView(holder) ?: return
+        clearSwipeVisual(root)
+        rootTargets[root] = QuoteTarget(talker, msgId, msg)
     }
 
     private fun installRecyclerDispatchHook(): Boolean {
@@ -1120,7 +1179,7 @@ private class SwipeQuoteAdapter(
         while (current != null && current != Any::class.java) {
             for (field in KavaReflector.declaredFields(current)) {
                 if (Modifier.isStatic(field.modifiers)) continue
-                if (field.name == "itemView" && View::class.java.isAssignableFrom(field.type)) {
+                if ((field.name == "itemView" || field.name == "convertView") && View::class.java.isAssignableFrom(field.type)) {
                     val accessible = KavaReflector.accessible(field)
                     holderRootFieldCache[clazz] = Cached(accessible)
                     return accessible
