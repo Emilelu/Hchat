@@ -27,13 +27,10 @@ android {
 
     signingConfigs {
         create("。。") {
-            storeFile = file("keystore/。。.jks")
-            storePassword = providers.environmentVariable("HCAT_STORE_PASSWORD").orNull
-                ?: error("缺少 HCAT_STORE_PASSWORD")
-            keyAlias = providers.environmentVariable("HCAT_KEY_ALIAS").orNull
-                ?: error("缺少 HCAT_KEY_ALIAS")
-            keyPassword = providers.environmentVariable("HCAT_KEY_PASSWORD").orNull
-                ?: error("缺少 HCAT_KEY_PASSWORD")
+            storeFile = file("/data/local/tmp/ks.jks")
+            storePassword = "123456"
+            keyAlias = "k"
+            keyPassword = "123456"
         }
     }
 

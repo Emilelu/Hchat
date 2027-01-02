@@ -17,7 +17,10 @@ internal class MessageBlockRules(private val settings: MessageBlockSettings) {
     fun matches(parsed: WeChatParsedMessage): Boolean {
         val talker = parsed.talker
         val sender = parsed.sender
-        if (talker.isBlank() || sender.isBlank()) return false
+        // 群通话开始/结束等系统消息（type 10000）常常没有发送者，按会话本身匹配屏蔽规则。
+        val isSystemMessage = parsed.type == 10000
+        if (talker.isBlank()) return false
+        if (sender.isBlank() && !isSystemMessage) return false
         if (parsed.selfWxId.isNotBlank() && sender == parsed.selfWxId) return false
 
         val message = buildMessage(parsed)
@@ -65,7 +68,7 @@ internal class MessageBlockRules(private val settings: MessageBlockSettings) {
     private fun buildMessage(parsed: WeChatParsedMessage): WeChatMessage {
         return WeChatMessage.fromTransient(
             parsed.talker,
-            parsed.sender,
+            parsed.sender.ifBlank { parsed.talker },
             parsed.content,
             if (parsed.createTimeSeconds > 0L) parsed.createTimeSeconds * 1000L else System.currentTimeMillis(),
             false,
