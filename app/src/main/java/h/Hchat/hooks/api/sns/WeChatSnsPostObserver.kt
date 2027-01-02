@@ -122,7 +122,8 @@ class WeChatSnsPostObserver(
             types.size == 2 &&
             types[0] == java.lang.Long.TYPE &&
             types[1].name == SnsInteractionLocator.SNS_INFO_CLASS &&
-            method.declaringClass.name.startsWith("com.tencent.mm.plugin.sns.storage.")
+            (method.declaringClass.name.startsWith("com.tencent.mm.plugin.sns.storage.") ||
+                method.declaringClass.name.startsWith("v73."))
     }
 
     companion object {

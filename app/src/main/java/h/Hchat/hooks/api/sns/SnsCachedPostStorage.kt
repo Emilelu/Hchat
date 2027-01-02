@@ -217,7 +217,7 @@ internal class SnsCachedPostStorage(
                 KavaReflector.declaredMethods(core).filter { m ->
                     java.lang.reflect.Modifier.isStatic(m.modifiers) &&
                         m.parameterTypes.isEmpty() &&
-                        isSnsDbType(m.returnType)
+                        isSnsInfoStorageType(m.returnType)
                 }
             }.getOrElse { emptyList() }
             if (fallback.size == 1) methods = fallback
@@ -273,7 +273,18 @@ internal class SnsCachedPostStorage(
             !Modifier.isAbstract(method.modifiers) &&
             method.parameterTypes.isEmpty() &&
             !method.returnType.isPrimitive &&
-            (method.returnType.name.startsWith(SNS_STORAGE_PACKAGE) || isSnsDbType(method.returnType))
+            (method.returnType.name.startsWith(SNS_STORAGE_PACKAGE) ||
+                isSnsInfoStorageType(method.returnType))
+    }
+
+    /** 8.0.42：SnsInfoStorage 混淆为 v73.q0，按“有返回 SnsInfo 的方法”识别。 */
+    private fun isSnsInfoStorageType(type: Class<*>?): Boolean {
+        if (type == null) return false
+        return runCatching {
+            KavaReflector.declaredMethods(type).any {
+                it.returnType.name == SnsInteractionLocator.SNS_INFO_CLASS
+            }
+        }.getOrDefault(false)
     }
 
     /** 8.0.42 的 SNS 存储类被混淆（v73.w0 extends k04.f），按基类识别。 */
